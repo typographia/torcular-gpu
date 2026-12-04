@@ -20,7 +20,7 @@ use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use torcular_display::{
     Affine, BlendMode, DisplayList, DrawOp, ImageColorSpace, ImageData, ImageFilter, PathSegment,
-    StrokeCap, StrokeJoin,
+    ShadingData, ShadingKind, StrokeCap, StrokeJoin,
 };
 use torcular_layout::Rect;
 
@@ -71,6 +71,14 @@ enum Cmd {
     Group {
         cmds: Vec<Cmd>,
         alpha: f32,
+        scissor: Option<[u32; 4]>,
+    },
+    Shading {
+        shading: Arc<ShadingData>,
+        bbox: Rect,
+        transform: Affine,
+        alpha: f32,
+        flip_y: bool,
         scissor: Option<[u32; 4]>,
     },
     StencilMask {
@@ -479,6 +487,33 @@ impl GpuRenderer {
                         tint: *tint,
                         corners: *corners,
                         uvs: *uvs,
+                        scissor: *scissor,
+                    });
+                }
+                Cmd::Shading {
+                    shading,
+                    bbox,
+                    transform,
+                    alpha,
+                    flip_y,
+                    scissor,
+                } => {
+                    let Some((rgba, sw, sh, corners)) =
+                        rasterise_shading(shading, *transform, *bbox, width, height)
+                    else {
+                        continue;
+                    };
+                    let texture = self.upload_image(&rgba, sw, sh);
+                    out.push(Prepared::Texture {
+                        texture,
+                        sampler: self.linear_sampler.clone(),
+                        tint: [*alpha, *alpha, *alpha, *alpha],
+                        corners,
+                        uvs: if *flip_y {
+                            [[0.0, 1.0], [1.0, 1.0], [0.0, 0.0], [1.0, 0.0]]
+                        } else {
+                            [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]
+                        },
                         scissor: *scissor,
                     });
                 }
@@ -990,7 +1025,28 @@ impl Collector {
                     });
                 }
                 DrawOp::TilingPattern { .. } => self.warn("tiling patterns are not rasterised"),
-                DrawOp::Shading { .. } => self.warn("shadings are not rasterised yet"),
+                DrawOp::Shading {
+                    bbox,
+                    shading,
+                    alpha,
+                    flip_y,
+                    blend,
+                    ..
+                } => {
+                    if *blend != BlendMode::Normal {
+                        self.warn("shading blend modes other than Normal are painted as Normal");
+                    }
+                    self.flush();
+                    let scissor = self.scissor;
+                    self.cmds.push(Cmd::Shading {
+                        shading: Arc::clone(shading),
+                        bbox: *bbox,
+                        transform: self.transform,
+                        alpha: *alpha,
+                        flip_y: *flip_y,
+                        scissor,
+                    });
+                }
                 DrawOp::Group {
                     alpha,
                     blend,
@@ -1348,6 +1404,201 @@ fn shrink_to_fit(mut rgba: Vec<u8>, mut width: u32, mut height: u32, max: u32) -
         height = next_height;
     }
     (rgba, width, height)
+}
+
+/// Rasterises a shading into a device-sized texture.  Axial and radial
+/// shadings are evaluated per pixel in shading space; a sampled (type 1 or
+/// mesh) shading samples its pixels.
+fn rasterise_shading(
+    shading: &ShadingData,
+    to_device: Affine,
+    bbox: Rect,
+    width: u32,
+    height: u32,
+) -> Option<(Vec<u8>, u32, u32, [[f32; 2]; 4])> {
+    let corners = [
+        (bbox.left as f32 / 1.0e6, bbox.bottom as f32 / 1.0e6),
+        (bbox.right as f32 / 1.0e6, bbox.bottom as f32 / 1.0e6),
+        (bbox.left as f32 / 1.0e6, bbox.top as f32 / 1.0e6),
+        (bbox.right as f32 / 1.0e6, bbox.top as f32 / 1.0e6),
+    ];
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (x, y) in corners {
+        let (dx, dy) = to_device.map(x, y);
+        min_x = min_x.min(dx);
+        min_y = min_y.min(dy);
+        max_x = max_x.max(dx);
+        max_y = max_y.max(dy);
+    }
+    let left = min_x.floor().max(0.0) as u32;
+    let top = min_y.floor().max(0.0) as u32;
+    let right = max_x.ceil().min(width as f32) as u32;
+    let bottom = max_y.ceil().min(height as f32) as u32;
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let (sw, sh) = (right - left, bottom - top);
+    let device_from_page = to_device.invert()?;
+    let page_from_shading = Affine::from_row(
+        shading.matrix[0],
+        shading.matrix[2],
+        shading.matrix[1],
+        shading.matrix[3],
+        shading.matrix[4],
+        shading.matrix[5],
+    );
+    let shading_from_page = page_from_shading.invert()?;
+    let mut rgba = Vec::with_capacity((sw * sh * 4) as usize);
+    for y in 0..sh {
+        let device_y = (top + y) as f32 + 0.5;
+        for x in 0..sw {
+            let device_x = (left + x) as f32 + 0.5;
+            let (px, py) = device_from_page.map(device_x, device_y);
+            let (sx, sy) = shading_from_page.map(px, py);
+            let colour = eval_shading(shading, sx, sy);
+            let a = colour[3].clamp(0.0, 1.0);
+            rgba.push((colour[0].clamp(0.0, 1.0) * a * 255.0).round() as u8);
+            rgba.push((colour[1].clamp(0.0, 1.0) * a * 255.0).round() as u8);
+            rgba.push((colour[2].clamp(0.0, 1.0) * a * 255.0).round() as u8);
+            rgba.push((a * 255.0).round() as u8);
+        }
+    }
+    let corners = [
+        ndc(left as f32, top as f32, width, height),
+        ndc(right as f32, top as f32, width, height),
+        ndc(left as f32, bottom as f32, width, height),
+        ndc(right as f32, bottom as f32, width, height),
+    ];
+    Some((rgba, sw, sh, corners))
+}
+
+fn ramp(stops: &[(f32, [f32; 4])], t: f32) -> [f32; 4] {
+    if stops.is_empty() {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    if t <= stops[0].0 {
+        return stops[0].1;
+    }
+    for window in stops.windows(2) {
+        let (t0, c0) = window[0];
+        let (t1, c1) = window[1];
+        if t <= t1 {
+            let span = (t1 - t0).max(f32::EPSILON);
+            let f = ((t - t0) / span).clamp(0.0, 1.0);
+            return [
+                c0[0] + (c1[0] - c0[0]) * f,
+                c0[1] + (c1[1] - c0[1]) * f,
+                c0[2] + (c1[2] - c0[2]) * f,
+                c0[3] + (c1[3] - c0[3]) * f,
+            ];
+        }
+    }
+    stops[stops.len() - 1].1
+}
+
+fn eval_shading(shading: &ShadingData, x: f32, y: f32) -> [f32; 4] {
+    let background = shading.background.unwrap_or([1.0, 1.0, 1.0, 1.0]);
+    match &shading.kind {
+        ShadingKind::Axial { start, end } => {
+            let dx = end[0] - start[0];
+            let dy = end[1] - start[1];
+            let length = dx * dx + dy * dy;
+            if length <= f32::EPSILON {
+                return ramp(&shading.stops, 0.0);
+            }
+            let t = ((x - start[0]) * dx + (y - start[1]) * dy) / length;
+            if (t < 0.0 && !shading.extend[0]) || (t > 1.0 && !shading.extend[1]) {
+                return background;
+            }
+            ramp(&shading.stops, t.clamp(0.0, 1.0))
+        }
+        ShadingKind::Radial {
+            start,
+            start_radius,
+            end,
+            end_radius,
+        } => {
+            let dx = end[0] - start[0];
+            let dy = end[1] - start[1];
+            let a = dx * dx + dy * dy - (end_radius - start_radius).powi(2);
+            let bx = x - start[0];
+            let by = y - start[1];
+            let b = 2.0 * (bx * dx + by * dy - start_radius * (end_radius - start_radius));
+            let c = bx * bx + by * by - start_radius * start_radius;
+            let mut roots = [0.0f32; 2];
+            let mut count = 0;
+            if a.abs() < 1.0e-6 {
+                if b.abs() > 1.0e-6 {
+                    roots[0] = -c / b;
+                    count = 1;
+                }
+            } else {
+                let disc = b * b - 4.0 * a * c;
+                if disc < 0.0 {
+                    return background;
+                }
+                let root = disc.sqrt();
+                roots[0] = (-b + root) / (2.0 * a);
+                roots[1] = (-b - root) / (2.0 * a);
+                count = 2;
+            }
+            let t = (0..count)
+                .map(|index| roots[index])
+                .find(|t| *t >= 0.0 && *t <= 1.0)
+                .or_else(|| {
+                    (0..count)
+                        .map(|index| roots[index])
+                        .find(|t| *t >= 0.0)
+                });
+            let Some(t) = t else {
+                return background;
+            };
+            if (t < 0.0 && !shading.extend[0]) || (t > 1.0 && !shading.extend[1]) {
+                return background;
+            }
+            ramp(&shading.stops, t.clamp(0.0, 1.0))
+        }
+        ShadingKind::Sampled {
+            bounds,
+            width,
+            height,
+            pixels,
+            bottom_up,
+            ..
+        } => {
+            let left = bounds.left as f32 / 1.0e6;
+            let right = bounds.right as f32 / 1.0e6;
+            let bottom = bounds.bottom as f32 / 1.0e6;
+            let top = bounds.top as f32 / 1.0e6;
+            if right <= left || top <= bottom || *width == 0 || *height == 0 {
+                return background;
+            }
+            let u = (x - left) / (right - left);
+            let v = if *bottom_up {
+                (y - bottom) / (top - bottom)
+            } else {
+                (top - y) / (top - bottom)
+            };
+            if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+                return background;
+            }
+            let px = ((u * (*width as f32 - 1.0)).round() as usize).min(*width as usize - 1);
+            let py = ((v * (*height as f32 - 1.0)).round() as usize).min(*height as usize - 1);
+            let offset = (py * *width as usize + px) * 4;
+            let Some(pixel) = pixels.get(offset..offset + 4) else {
+                return background;
+            };
+            [
+                f32::from(pixel[0]) / 255.0,
+                f32::from(pixel[1]) / 255.0,
+                f32::from(pixel[2]) / 255.0,
+                f32::from(pixel[3]) / 255.0,
+            ]
+        }
+    }
 }
 
 /// Intersects two device rects given as (x, y, width, height).

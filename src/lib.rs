@@ -2809,14 +2809,36 @@ impl Collector {
                     // the way the CPU rasteriser does.
                     let (width, data) = if bitmap.lcd {
                         let pixels = (bitmap.width / 3) as usize;
+                        // pdfium's DrawNormalTextHelper picks which subpixels
+                        // feed each column from the fractional origin.
+                        let phase = (((px * 3.0) as i32) % 3).max(0);
                         let mut mask = Vec::with_capacity(pixels * bitmap.rows as usize);
                         for row in 0..bitmap.rows as usize {
                             let base = row * bitmap.pitch as usize;
+                            let byte = |offset: usize| u16::from(bitmap.data[offset]);
+                            let average = |offset: usize| {
+                                ((byte(offset) + byte(offset + 1) + byte(offset + 2)) / 3) as u8
+                            };
                             for col in 0..pixels {
                                 let o = base + col * 3;
-                                let coverage =
-                                    bitmap.data[o] / 3 + bitmap.data[o + 1] / 3 + bitmap.data[o + 2] / 3;
-                                mask.push(torcular_display::TEXT_GAMMA[coverage as usize]);
+                                let coverage = match phase {
+                                    0 => average(o),
+                                    1 => {
+                                        if col == 0 {
+                                            ((byte(o) + byte(o + 1)) / 3) as u8
+                                        } else {
+                                            average(o - 1)
+                                        }
+                                    }
+                                    _ => {
+                                        if col == 0 {
+                                            (byte(o) / 3) as u8
+                                        } else {
+                                            average(o - 2)
+                                        }
+                                    }
+                                };
+                                mask.push(torcular_display::TEXT_GAMMA[usize::from(coverage)]);
                             }
                         }
                         (bitmap.width / 3, Arc::from(mask.as_slice()))

@@ -106,3 +106,81 @@ fn clip_op_scissors_to_its_bbox() {
     assert_eq!(at(7, 7), 255, "the square outside the clip is cut");
     assert_eq!(at(1, 1), 255, "left of the clip stays white");
 }
+
+fn white_rect(left: f32, bottom: f32, right: f32, top: f32, alpha: f32) -> DrawOp {
+    DrawOp::Path {
+        segments: rect_path(left, bottom, right, top),
+        bbox: rect(
+            (left * 1.0e6) as i64,
+            (bottom * 1.0e6) as i64,
+            (right * 1.0e6) as i64,
+            (top * 1.0e6) as i64,
+        ),
+        fill: Some([1.0, 1.0, 1.0, alpha]),
+        stroke: None,
+        width: 0.0,
+        stroke_style: None,
+        even_odd: false,
+        glyph: None,
+        rect_aa: true,
+        blend: BlendMode::Normal,
+    }
+}
+
+#[test]
+fn luminance_soft_mask_limits_content_to_the_mask() {
+    let Some(gpu) = torcular_gpu::GpuRenderer::new() else {
+        eprintln!("no wgpu adapter available; skipping the soft-mask test");
+        return;
+    };
+    let soft = DrawOp::SoftMask {
+        mask: std::sync::Arc::new(DisplayList {
+            ops: vec![white_rect(0.0, 0.0, 5.0, 10.0, 1.0)],
+        }),
+        luminance: true,
+        blend: BlendMode::Normal,
+        transfer: None,
+        backdrop: None,
+        ops: vec![black_square_expanded()],
+    };
+    let frame = gpu.render(&DisplayList { ops: vec![soft] }, 10, 10, Affine::IDENTITY);
+    let at = |x: usize, y: usize| frame.rgba[(y * 10 + x) * 4];
+    assert_eq!(at(2, 5), 0, "inside the mask stays black");
+    assert_eq!(at(8, 5), 255, "outside the mask is white");
+}
+
+#[test]
+fn alpha_soft_mask_scales_coverage() {
+    let Some(gpu) = torcular_gpu::GpuRenderer::new() else {
+        eprintln!("no wgpu adapter available; skipping the soft-mask test");
+        return;
+    };
+    let soft = DrawOp::SoftMask {
+        mask: std::sync::Arc::new(DisplayList {
+            ops: vec![white_rect(0.0, 0.0, 10.0, 10.0, 0.5)],
+        }),
+        luminance: false,
+        blend: BlendMode::Normal,
+        transfer: None,
+        backdrop: None,
+        ops: vec![black_square_expanded()],
+    };
+    let frame = gpu.render(&DisplayList { ops: vec![soft] }, 10, 10, Affine::IDENTITY);
+    let value = frame.rgba[(5 * 10 + 5) * 4];
+    assert!((126..=129).contains(&value), "50% alpha mask should halve the black, got {value}");
+}
+
+fn black_square_expanded() -> DrawOp {
+    DrawOp::Path {
+        segments: rect_path(0.0, 0.0, 10.0, 10.0),
+        bbox: rect(0, 0, 10_000_000, 10_000_000),
+        fill: Some([0.0, 0.0, 0.0, 1.0]),
+        stroke: None,
+        width: 0.0,
+        stroke_style: None,
+        even_odd: false,
+        glyph: None,
+        rect_aa: true,
+        blend: BlendMode::Normal,
+    }
+}

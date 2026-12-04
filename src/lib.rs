@@ -51,6 +51,7 @@ pub struct GpuRenderer {
     queue: wgpu::Queue,
     solid: wgpu::RenderPipeline,
     textured: wgpu::RenderPipeline,
+    masked: wgpu::RenderPipeline,
     linear_sampler: wgpu::Sampler,
     nearest_sampler: wgpu::Sampler,
     texture_layout: wgpu::BindGroupLayout,
@@ -72,6 +73,13 @@ enum Cmd {
         alpha: f32,
         scissor: Option<[u32; 4]>,
     },
+    SoftMask {
+        mask: Vec<Cmd>,
+        ops: Vec<Cmd>,
+        luminance: bool,
+        backdrop: Option<[f32; 4]>,
+        scissor: Option<[u32; 4]>,
+    },
 }
 
 /// Commands with images uploaded and groups rendered offscreen.
@@ -85,6 +93,20 @@ enum Prepared {
         uvs: [[f32; 2]; 4],
         scissor: Option<[u32; 4]>,
     },
+    Masked {
+        content: wgpu::Texture,
+        mask: wgpu::Texture,
+        luminance: bool,
+        scissor: Option<[u32; 4]>,
+    },
+}
+
+/// What a render pass clears its target to before drawing.
+#[derive(Clone, Copy)]
+enum Clear {
+    Paper,
+    Transparent,
+    Colour([f64; 4]),
 }
 
 struct Collector {
@@ -151,6 +173,11 @@ impl GpuRenderer {
         let textured_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("torcular-gpu-textured-layout"),
             bind_group_layouts: &[&texture_layout],
+            push_constant_ranges: &[],
+        });
+        let masked_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("torcular-gpu-masked-layout"),
+            bind_group_layouts: &[&texture_layout, &texture_layout],
             push_constant_ranges: &[],
         });
         let blend = premultiplied_blend();
@@ -263,11 +290,63 @@ impl GpuRenderer {
             min_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
         });
+        let masked = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("torcular-gpu-masked"),
+            layout: Some(&masked_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_textured"),
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<TextureVertex>() as wgpu::BufferAddress,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x2,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x2,
+                            offset: 8,
+                            shader_location: 1,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 16,
+                            shader_location: 2,
+                        },
+                    ],
+                }],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState {
+                count: SAMPLES,
+                ..Default::default()
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_masked"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview: None,
+            cache: None,
+        });
         Some(Self {
             device,
             queue,
             solid,
             textured,
+            masked,
             linear_sampler,
             nearest_sampler,
             texture_layout,
@@ -300,7 +379,7 @@ impl GpuRenderer {
 
         let prepared = self.prepare(&cmds, width, height);
         let target = self.create_target(width, height, false);
-        self.draw(&target, &prepared, true);
+        self.draw(&target, &prepared, Clear::Paper);
 
         let bytes_per_row = width * 4;
         let padded = bytes_per_row.div_ceil(256) * 256;
@@ -396,6 +475,40 @@ impl GpuRenderer {
                         scissor: *scissor,
                     });
                 }
+                Cmd::SoftMask {
+                    mask,
+                    ops,
+                    luminance,
+                    backdrop,
+                    scissor,
+                } => {
+                    let mask_prepared = self.prepare(mask, width, height);
+                    let mask_texture = self.create_target(width, height, true);
+                    // A luminosity mask measures luminance over its backdrop
+                    // (opaque black by default); an alpha mask only needs the
+                    // group's alpha, so it starts transparent.
+                    let clear = if *luminance {
+                        let colour = backdrop.unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                        Clear::Colour([
+                            f64::from(colour[0]),
+                            f64::from(colour[1]),
+                            f64::from(colour[2]),
+                            1.0,
+                        ])
+                    } else {
+                        Clear::Transparent
+                    };
+                    self.draw(&mask_texture, &mask_prepared, clear);
+                    let content_prepared = self.prepare(ops, width, height);
+                    let content_texture = self.create_target(width, height, true);
+                    self.draw(&content_texture, &content_prepared, Clear::Transparent);
+                    out.push(Prepared::Masked {
+                        content: content_texture,
+                        mask: mask_texture,
+                        luminance: *luminance,
+                        scissor: *scissor,
+                    });
+                }
                 Cmd::Group {
                     cmds: inner,
                     alpha,
@@ -403,7 +516,7 @@ impl GpuRenderer {
                 } => {
                     let prepared = self.prepare(inner, width, height);
                     let texture = self.create_target(width, height, true);
-                    self.draw(&texture, &prepared, false);
+                    self.draw(&texture, &prepared, Clear::Transparent);
                     let w = width as f32;
                     let h = height as f32;
                     out.push(Prepared::Texture {
@@ -425,7 +538,7 @@ impl GpuRenderer {
         out
     }
 
-    fn draw(&self, target: &wgpu::Texture, prepared: &[Prepared], paper: bool) {
+    fn draw(&self, target: &wgpu::Texture, prepared: &[Prepared], clear: Clear) {
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let multisampled = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("torcular-gpu-msaa"),
@@ -448,15 +561,15 @@ impl GpuRenderer {
                     view: &msaa_view,
                     resolve_target: Some(&view),
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(if paper {
-                            wgpu::Color {
+                        load: wgpu::LoadOp::Clear(match clear {
+                            Clear::Paper => wgpu::Color {
                                 r: 1.0,
                                 g: 1.0,
                                 b: 1.0,
                                 a: 1.0,
-                            }
-                        } else {
-                            wgpu::Color::TRANSPARENT
+                            },
+                            Clear::Transparent => wgpu::Color::TRANSPARENT,
+                            Clear::Colour([r, g, b, a]) => wgpu::Color { r, g, b, a },
                         }),
                         store: wgpu::StoreOp::Store,
                     },
@@ -470,6 +583,7 @@ impl GpuRenderer {
                 let scissor = match item {
                     Prepared::Solid(_, scissor) => *scissor,
                     Prepared::Texture { scissor, .. } => *scissor,
+                    Prepared::Masked { scissor, .. } => *scissor,
                 };
                 if scissor != current {
                     current = scissor;
@@ -548,6 +662,77 @@ impl GpuRenderer {
                             .write_buffer(&buffer, 0, bytemuck::cast_slice(&vertices));
                         pass.set_pipeline(&self.textured);
                         pass.set_bind_group(0, &bind_group, &[]);
+                        pass.set_vertex_buffer(0, buffer.slice(..));
+                        pass.draw(0..vertices.len() as u32, 0..1);
+                    }
+                    Prepared::Masked {
+                        content,
+                        mask,
+                        luminance,
+                        scissor: _,
+                    } => {
+                        let content_view =
+                            content.create_view(&wgpu::TextureViewDescriptor::default());
+                        let mask_view = mask.create_view(&wgpu::TextureViewDescriptor::default());
+                        let content_group =
+                            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("torcular-gpu-content"),
+                                layout: &self.texture_layout,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: wgpu::BindingResource::TextureView(&content_view),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                                    },
+                                ],
+                            });
+                        let mask_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("torcular-gpu-mask"),
+                            layout: &self.texture_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: wgpu::BindingResource::TextureView(&mask_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                                },
+                            ],
+                        });
+                        let w = target.size().width as f32;
+                        let h = target.size().height as f32;
+                        let corners = [
+                            ndc(0.0, 0.0, w as u32, h as u32),
+                            ndc(w, 0.0, w as u32, h as u32),
+                            ndc(0.0, h, w as u32, h as u32),
+                            ndc(w, h, w as u32, h as u32),
+                        ];
+                        let uvs = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+                        let sign = if *luminance { -1.0 } else { 1.0 };
+                        let order = [0usize, 1, 2, 2, 1, 3];
+                        let vertices: Vec<TextureVertex> = order
+                            .iter()
+                            .map(|index| TextureVertex {
+                                position: corners[*index],
+                                uv: uvs[*index],
+                                tint: [1.0, 1.0, 1.0, sign],
+                            })
+                            .collect();
+                        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("torcular-gpu-mask-vertices"),
+                            size: (vertices.len() * std::mem::size_of::<TextureVertex>()) as u64,
+                            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        });
+                        self.queue
+                            .write_buffer(&buffer, 0, bytemuck::cast_slice(&vertices));
+                        pass.set_pipeline(&self.masked);
+                        pass.set_bind_group(0, &content_group, &[]);
+                        pass.set_bind_group(1, &mask_group, &[]);
                         pass.set_vertex_buffer(0, buffer.slice(..));
                         pass.draw(0..vertices.len() as u32, 0..1);
                     }
@@ -793,9 +978,59 @@ impl Collector {
                     self.warn("CMYK groups are approximated by their CMY pass");
                     self.emit(cmy);
                 }
-                DrawOp::SoftMask { ops, .. } => {
-                    self.warn("soft masks are approximated by painting the content");
-                    self.emit(ops);
+                DrawOp::SoftMask {
+                    mask,
+                    luminance,
+                    blend,
+                    transfer,
+                    backdrop,
+                    ops,
+                } => {
+                    if *blend != BlendMode::Normal {
+                        self.warn("soft-mask blend modes other than Normal are painted as Normal");
+                    }
+                    if transfer.is_some() {
+                        self.warn("soft-mask transfer functions are ignored by the GPU backend");
+                    }
+                    let mut mask_build = Collector {
+                        width: self.width,
+                        height: self.height,
+                        transform: self.transform,
+                        warnings: Vec::new(),
+                        cmds: Vec::new(),
+                        pending: Vec::new(),
+                        pending_scissor: None,
+                        scissor: None,
+                    };
+                    mask_build.emit(&mask.ops);
+                    mask_build.flush();
+                    for warning in mask_build.warnings.drain(..) {
+                        self.warn(&warning);
+                    }
+                    let mut content = Collector {
+                        width: self.width,
+                        height: self.height,
+                        transform: self.transform,
+                        warnings: Vec::new(),
+                        cmds: Vec::new(),
+                        pending: Vec::new(),
+                        pending_scissor: None,
+                        scissor: None,
+                    };
+                    content.emit(ops);
+                    content.flush();
+                    for warning in content.warnings.drain(..) {
+                        self.warn(&warning);
+                    }
+                    self.flush();
+                    let scissor = self.scissor;
+                    self.cmds.push(Cmd::SoftMask {
+                        mask: mask_build.cmds,
+                        ops: content.cmds,
+                        luminance: *luminance,
+                        backdrop: *backdrop,
+                        scissor,
+                    });
                 }
                 DrawOp::StencilMask { ops, .. } => {
                     self.warn("stencil masks are approximated by painting the content");
@@ -1121,8 +1356,6 @@ fn decode_jpeg(image: &ImageData) -> Option<(Vec<u8>, u32, u32)> {
             let sh = height.div_ceil(divisor);
             if sw.max(sh) <= JPEG_DECODE_MAX {
                 decoder.scale(sw as u16, sh as u16).ok()?;
-                width = sw;
-                height = sh;
                 break;
             }
         }
@@ -1329,5 +1562,21 @@ fn vs_textured(
 @fragment
 fn fs_textured(in: TextureOut) -> @location(0) vec4<f32> {
     return textureSample(image_texture, image_sampler, in.uv) * in.tint;
+}
+
+@group(0) @binding(0) var content_texture: texture_2d<f32>;
+@group(0) @binding(1) var content_sampler: sampler;
+@group(1) @binding(0) var mask_texture: texture_2d<f32>;
+@group(1) @binding(1) var mask_sampler: sampler;
+
+@fragment
+fn fs_masked(in: TextureOut) -> @location(0) vec4<f32> {
+    let content = textureSample(content_texture, content_sampler, in.uv);
+    let mask = textureSample(mask_texture, mask_sampler, in.uv);
+    var value = mask.a;
+    if (in.tint.a < 0.0) {
+        value = dot(mask.rgb, vec3<f32>(0.3, 0.59, 0.11));
+    }
+    return content * value;
 }
 "#;

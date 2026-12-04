@@ -880,7 +880,6 @@ impl GpuRenderer {
 
     fn draw_simple(&self, target: &wgpu::Texture, prepared: &[Prepared], clear: Clear) {
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let loading = matches!(clear, Clear::Load);
         let multisampled = (!loading).then(|| {
             self.device.create_texture(&wgpu::TextureDescriptor {
@@ -1169,6 +1168,38 @@ impl GpuRenderer {
     }
 }
 
+/// A path or image whose blend mode needs the backdrop shader.
+fn shader_blend(op: &DrawOp) -> Option<BlendMode> {
+    let mode = match op {
+        DrawOp::Path { blend, .. } | DrawOp::Image { blend, .. } => *blend,
+        _ => return None,
+    };
+    (BlendKind::of(mode).is_none()).then_some(mode)
+}
+
+/// The same op with its blend reset, so a wrapper group can own the mode.
+fn without_blend(op: &DrawOp) -> Option<DrawOp> {
+    match op {
+        DrawOp::Path { blend, .. } => {
+            let mut copy = op.clone();
+            if let DrawOp::Path { blend: slot, .. } = &mut copy {
+                *slot = BlendMode::Normal;
+            }
+            let _ = blend;
+            Some(copy)
+        }
+        DrawOp::Image { blend, .. } => {
+            let mut copy = op.clone();
+            if let DrawOp::Image { blend: slot, .. } = &mut copy {
+                *slot = BlendMode::Normal;
+            }
+            let _ = blend;
+            Some(copy)
+        }
+        _ => None,
+    }
+}
+
 /// The shader's mode index for a blend mode (W3C order).
 fn blend_code(mode: BlendMode) -> u32 {
     match mode {
@@ -1384,7 +1415,7 @@ fn create_solid_pipeline(
         },
         depth_stencil: None,
         multisample: wgpu::MultisampleState {
-            count: SAMPLES,
+            count: samples,
             ..Default::default()
         },
         fragment: Some(wgpu::FragmentState {
@@ -1497,6 +1528,39 @@ impl Collector {
 
     fn emit(&mut self, ops: &[DrawOp]) {
         for op in ops {
+            // Blend modes the fixed-function pipelines cannot express go
+            // through the backdrop shader as a one-child group.
+            if let Some(mode) = shader_blend(op) {
+                if let Some(inner_op) = without_blend(op) {
+                    let mut inner = Collector {
+                        width: self.width,
+                        height: self.height,
+                        transform: self.transform,
+                        warnings: Vec::new(),
+                        cmds: Vec::new(),
+                        pending: Vec::new(),
+                        pending_scissor: None,
+                        pending_blend: BlendKind::Normal,
+                        current_blend: BlendKind::Normal,
+                        scissor: None,
+                    };
+                    inner.emit(std::slice::from_ref(&inner_op));
+                    inner.flush();
+                    for warning in inner.warnings.drain(..) {
+                        self.warn(&warning);
+                    }
+                    self.flush();
+                    let scissor = self.scissor;
+                    self.cmds.push(Cmd::Group {
+                        cmds: inner.cmds,
+                        children: None,
+                        alpha: 1.0,
+                        blend: mode,
+                        scissor,
+                    });
+                    continue;
+                }
+            }
             match op {
                 DrawOp::Path {
                     segments,
@@ -1612,9 +1676,6 @@ impl Collector {
                 } => {
                     // Group blends run through the backdrop shader.
                     let kind = *blend;
-                    if *knockout {
-                        self.warn("knockout groups are painted as plain groups");
-                    }
                     let build = |ops: &[DrawOp]| -> Vec<Cmd> {
                         let mut inner = Collector {
                             width: self.width,

@@ -59,8 +59,10 @@ pub struct GpuRenderer {
     blend_params_layout: wgpu::BindGroupLayout,
     linear_sampler: wgpu::Sampler,
     nearest_sampler: wgpu::Sampler,
+    repeat_sampler: wgpu::Sampler,
     texture_layout: wgpu::BindGroupLayout,
     max_texture: u32,
+    warnings: std::cell::RefCell<Vec<String>>,
 }
 
 /// Device-independent draw commands collected from a DisplayList.
@@ -79,6 +81,14 @@ enum Cmd {
         children: Option<Vec<Vec<Cmd>>>,
         alpha: f32,
         blend: BlendMode,
+        scissor: Option<[u32; 4]>,
+    },
+    TilingPattern {
+        pattern: Arc<torcular_display::TilingPatternData>,
+        bbox: Rect,
+        tint: Option<[f32; 4]>,
+        transform: Affine,
+        alpha: f32,
         scissor: Option<[u32; 4]>,
     },
     Shading {
@@ -321,6 +331,14 @@ impl GpuRenderer {
             min_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
         });
+        let repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("torcular-gpu-repeat"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let masked = create_masked_pipeline(&device, &shader, &masked_layout, SAMPLES);
         let masked_single = create_masked_pipeline(&device, &shader, &masked_layout, 1);
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -333,6 +351,14 @@ impl GpuRenderer {
             label: Some("torcular-gpu-nearest"),
             mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("torcular-gpu-repeat"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
         let masked = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -399,8 +425,10 @@ impl GpuRenderer {
             blend_params_layout,
             linear_sampler,
             nearest_sampler,
+            repeat_sampler,
             texture_layout,
             max_texture: limits.max_texture_dimension_2d.min(16384),
+            warnings: std::cell::RefCell::new(Vec::new()),
         })
     }
 
@@ -426,10 +454,15 @@ impl GpuRenderer {
         };
         collector.emit(&list.ops);
         collector.flush();
-        let warnings = collector.warnings;
+        let mut warnings = collector.warnings;
         let cmds = collector.cmds;
 
         let prepared = self.prepare(&cmds, width, height);
+        for warning in self.warnings.borrow_mut().drain(..) {
+            if !warnings.iter().any(|existing| existing == &warning) {
+                warnings.push(warning);
+            }
+        }
         let target = self.create_target(width, height, false);
         self.draw(&target, &prepared, Clear::Paper);
 
@@ -526,6 +559,151 @@ impl GpuRenderer {
                         corners: *corners,
                         uvs: *uvs,
                         blend: *blend,
+                        scissor: *scissor,
+                    });
+                }
+                Cmd::TilingPattern {
+                    pattern,
+                    bbox,
+                    tint,
+                    transform,
+                    alpha,
+                    scissor,
+                } => {
+                    let m = pattern.matrix;
+                    // Only axis-aligned steps can repeat through a texture
+                    // sampler; anything else needs per-pixel evaluation.
+                    if m[1].abs() > 1.0e-3 || m[2].abs() > 1.0e-3 {
+                        self.warn("rotated tiling patterns are not rasterised");
+                        continue;
+                    }
+                    let tw = (m[0] * pattern.x_step).abs();
+                    let th = (m[3] * pattern.y_step).abs();
+                    if tw < 1.0e-3 || th < 1.0e-3 {
+                        continue;
+                    }
+                    let b = *bbox;
+                    let (b_left, b_bottom) = (b.left as f32 / 1.0e6, b.bottom as f32 / 1.0e6);
+                    let (b_right, b_top) = (b.right as f32 / 1.0e6, b.top as f32 / 1.0e6);
+                    let single = tw >= b_right - b_left && th >= b_top - b_bottom;
+                    let origin = (
+                        m[0] * pattern.bbox[0] + m[2] * pattern.bbox[1] + m[4],
+                        m[1] * pattern.bbox[0] + m[3] * pattern.bbox[1] + m[5],
+                    );
+                    // The cell is already in page space; once the step is at
+                    // least the bbox the whole area is one tile, otherwise the
+                    // tile texture repeats.
+                    let (left, top, dw, dh) = if single {
+                        let (x0, y0) = transform.map(b_left, b_bottom);
+                        let (x1, y1) = transform.map(b_right, b_top);
+                        (
+                            x0.min(x1).floor(),
+                            y0.min(y1).floor(),
+                            (x0 - x1).abs().ceil().max(1.0) as u32,
+                            (y0 - y1).abs().ceil().max(1.0) as u32,
+                        )
+                    } else {
+                        let (ox, oy) = transform.map(origin.0, origin.1);
+                        let (ex, ey) = transform.map(origin.0 + tw, origin.1 + th);
+                        (
+                            ox.min(ex).floor(),
+                            oy.min(ey).floor(),
+                            (ex - ox).abs().ceil().max(1.0) as u32,
+                            (ey - oy).abs().ceil().max(1.0) as u32,
+                        )
+                    };
+                    let mut cell = Collector {
+                        width,
+                        height,
+                        transform: *transform,
+                        warnings: Vec::new(),
+                        cmds: Vec::new(),
+                        pending: Vec::new(),
+                        pending_scissor: None,
+                        pending_blend: BlendKind::Normal,
+                        current_blend: BlendKind::Normal,
+                        scissor: None,
+                    };
+                    cell.emit(&pattern.cell.ops);
+                    cell.flush();
+                    for warning in cell.warnings.drain(..) {
+                        self.warn(&warning);
+                    }
+                    let cell_prepared = self.prepare(&cell.cmds, width, height);
+                    let page = self.create_target(width, height, true);
+                    self.draw(&page, &cell_prepared, Clear::Transparent);
+                    let tile = self.create_target(dw, dh, true);
+                    let sx = left.max(0.0) as u32;
+                    let sy = top.max(0.0) as u32;
+                    let sw = dw.min(width.saturating_sub(sx)).max(1);
+                    let sh = dh.min(height.saturating_sub(sy)).max(1);
+                    let mut encoder = self.device.create_command_encoder(
+                        &wgpu::CommandEncoderDescriptor { label: None },
+                    );
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &page,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d { x: sx, y: sy, z: 0 },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &tile,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: sw,
+                            height: sh,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    self.queue.submit(Some(encoder.finish()));
+                    let corners_page = [
+                        (b_left, b_bottom),
+                        (b_right, b_bottom),
+                        (b_left, b_top),
+                        (b_right, b_top),
+                    ];
+                    let mut min_x = f32::INFINITY;
+                    let mut min_y = f32::INFINITY;
+                    let mut max_x = f32::NEG_INFINITY;
+                    let mut max_y = f32::NEG_INFINITY;
+                    for (x, y) in corners_page {
+                        let (dx, dy) = transform.map(x, y);
+                        min_x = min_x.min(dx);
+                        min_y = min_y.min(dy);
+                        max_x = max_x.max(dx);
+                        max_y = max_y.max(dy);
+                    }
+                    let uv = |x: f32, y: f32| {
+                        if single {
+                            [(x - left) / dw as f32, (y - top) / dh as f32]
+                        } else {
+                            [(x - left) / dw as f32, (y - top) / dh as f32]
+                        }
+                    };
+                    out.push(Prepared::Texture {
+                        texture: tile,
+                        sampler: self.repeat_sampler.clone(),
+                        tint: match tint {
+                            Some(colour) => premultiply(*colour),
+                            None => [*alpha, *alpha, *alpha, *alpha],
+                        },
+                        corners: [
+                            ndc(min_x, min_y, width, height),
+                            ndc(max_x, min_y, width, height),
+                            ndc(min_x, max_y, width, height),
+                            ndc(max_x, max_y, width, height),
+                        ],
+                        uvs: [
+                            uv(min_x, min_y),
+                            uv(max_x, min_y),
+                            uv(min_x, max_y),
+                            uv(max_x, max_y),
+                        ],
+                        blend: BlendKind::Normal,
                         scissor: *scissor,
                     });
                 }
@@ -1101,6 +1279,13 @@ impl GpuRenderer {
         self.queue.submit(Some(encoder.finish()));
     }
 
+    fn warn(&self, message: &str) {
+        let mut warnings = self.warnings.borrow_mut();
+        if !warnings.iter().any(|existing| existing == message) {
+            warnings.push(message.to_string());
+        }
+    }
+
     fn create_target(&self, width: u32, height: u32, texture_binding: bool) -> wgpu::Texture {
         let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
         if texture_binding {
@@ -1643,7 +1828,28 @@ impl Collector {
                         scissor,
                     });
                 }
-                DrawOp::TilingPattern { .. } => self.warn("tiling patterns are not rasterised"),
+                DrawOp::TilingPattern {
+                    bbox,
+                    pattern,
+                    tint,
+                    alpha,
+                    blend,
+                    ..
+                } => {
+                    if *blend != BlendMode::Normal {
+                        self.warn("tiling-pattern blend modes other than Normal are painted as Normal");
+                    }
+                    self.flush();
+                    let scissor = self.scissor;
+                    self.cmds.push(Cmd::TilingPattern {
+                        pattern: Arc::clone(pattern),
+                        bbox: *bbox,
+                        tint: *tint,
+                        transform: self.transform,
+                        alpha: *alpha,
+                        scissor,
+                    });
+                }
                 DrawOp::Shading {
                     bbox,
                     shading,
@@ -2407,15 +2613,18 @@ fn samples_to_rgba(image: &ImageData) -> Option<Vec<u8>> {
     if image.bits_per_component != 8 {
         return None;
     }
+    // /Mask ranges are one min/max pair per colour component.
     let keyed = |sample: &[u8]| -> bool {
         let Some(ranges) = &image.mask_ranges else {
             return false;
         };
-        ranges.chunks_exact(2).any(|range| {
-            let (lo, hi) = (range[0], range[1]);
-            sample
-                .iter()
-                .all(|value| i64::from(*value) >= lo && i64::from(*value) <= hi)
+        if ranges.len() < sample.len() * 2 {
+            return false;
+        }
+        sample.iter().enumerate().all(|(index, value)| {
+            let lo = ranges[index * 2];
+            let hi = ranges[index * 2 + 1];
+            i64::from(*value) >= lo && i64::from(*value) <= hi
         })
     };
     let width = image.width as usize;

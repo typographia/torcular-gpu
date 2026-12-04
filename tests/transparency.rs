@@ -23,6 +23,7 @@ fn transparency_pages_render_close_to_the_cpu() {
         "perf_images_stencil_masks.pdf",
         "blendmode.pdf",
         "knockout_blend_multiply.pdf",
+        "colorkeymask.pdf",
     ] {
         let Some(path) = corpus(name) else {
             eprintln!("{name} not available; skipping");

@@ -679,8 +679,38 @@ impl GpuRenderer {
                         )
                     });
                     let texture = self.upload_image_sized(&rgba, tex_width, tex_height, exact);
+                    // pdfium stretches an image onto a whole-pixel rect, so
+                    // snap the quad to the same grid when it is axis-aligned.
+                    // A stencil keeps pdfium's fractional placement; a colour
+                    // image is stretched onto a whole-pixel rect.
+                    let corners = match exact.filter(|_| !image.image_mask) {
+                        Some((dw, dh)) => {
+                            let min_x = d0.0.min(d1.0).min(d2.0).min(d3.0);
+                            let max_x = d0.0.max(d1.0).max(d2.0).max(d3.0);
+                            let min_y = d0.1.min(d1.1).min(d2.1).min(d3.1);
+                            let max_y = d0.1.max(d1.1).max(d2.1).max(d3.1);
+                            let left = min_x.round();
+                            let top = min_y.round();
+                            // Keep each corner's side so the texture keeps its
+                            // orientation.
+                            let place = |corner: (f32, f32)| {
+                                let x = if (corner.0 - min_x) <= (max_x - corner.0) {
+                                    left
+                                } else {
+                                    left + dw as f32
+                                };
+                                let y = if (corner.1 - min_y) <= (max_y - corner.1) {
+                                    top
+                                } else {
+                                    top + dh as f32
+                                };
+                                ndc(x, y, width, height)
+                            };
+                            [place(d0), place(d1), place(d2), place(d3)]
+                        }
+                        None => *corners,
+                    };
                     let sampler = if image.image_mask {
-                        // A 1-bit stencil gets soft edges when it is stretched.
                         self.linear_sampler.clone()
                     } else if exact.is_some() && !image.interpolate {
                         self.nearest_sampler.clone()
@@ -695,7 +725,7 @@ impl GpuRenderer {
                         texture,
                         sampler,
                         tint: *tint,
-                        corners: *corners,
+                        corners,
                         uvs: *uvs,
                         blend: *blend,
                         scissor: *scissor,

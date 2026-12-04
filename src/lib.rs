@@ -584,8 +584,36 @@ impl GpuRenderer {
                     let Some((rgba, tex_width, tex_height)) = decode_rgba(image) else {
                         continue;
                     };
-                    let texture = self.upload_image(&rgba, tex_width, tex_height);
-                    let sampler = if image.interpolate {
+                    // An axis-aligned image that shrinks to whole device pixels
+                    // is resampled to exactly that grid, like the stretch
+                    // engine; anything else keeps the mip chain.
+                    let to_device = |point: [f32; 2]| {
+                        (
+                            (point[0] + 1.0) * 0.5 * width as f32,
+                            (1.0 - point[1]) * 0.5 * height as f32,
+                        )
+                    };
+                    let d0 = to_device(corners[0]);
+                    let d1 = to_device(corners[1]);
+                    let d2 = to_device(corners[2]);
+                    let d3 = to_device(corners[3]);
+                    let aligned = (d0.1 - d1.1).abs() < 0.01
+                        && (d2.1 - d3.1).abs() < 0.01
+                        && (d0.0 - d2.0).abs() < 0.01
+                        && (d1.0 - d3.0).abs() < 0.01;
+                    let exact = aligned.then(|| {
+                        (
+                            (d1.0 - d0.0).abs().round().max(1.0) as u32,
+                            (d2.1 - d0.1).abs().round().max(1.0) as u32,
+                        )
+                    });
+                    let texture = self.upload_image_sized(&rgba, tex_width, tex_height, exact);
+                    let sampler = if image.image_mask {
+                        // A 1-bit stencil gets soft edges when it is stretched.
+                        self.linear_sampler.clone()
+                    } else if exact.is_some() && !image.interpolate {
+                        self.nearest_sampler.clone()
+                    } else if image.interpolate {
                         self.linear_sampler.clone()
                     } else if *minify {
                         self.nearest_min_sampler.clone()
@@ -1499,6 +1527,19 @@ impl GpuRenderer {
     }
 
     fn upload_image(&self, rgba: &[u8], width: u32, height: u32) -> wgpu::Texture {
+        self.upload_image_sized(rgba, width, height, None)
+    }
+
+    /// The target is the device size the image will cover; when it is smaller
+    /// than the source the samples are area-averaged to exactly that grid,
+    /// which is what pdfium's stretch engine produces.
+    fn upload_image_sized(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        target: Option<(u32, u32)>,
+    ) -> wgpu::Texture {
         // Images decode straight; premultiply so the one blend state stays
         // correct for solids, images and group buffers alike.
         let mut premultiplied = Vec::with_capacity(rgba.len());
@@ -1511,6 +1552,13 @@ impl GpuRenderer {
         }
         let (premultiplied, width, height) =
             shrink_to_fit(premultiplied, width.max(1), height.max(1), self.max_texture);
+        let (premultiplied, width, height) = match target {
+            Some((dw, dh)) if dw >= 1 && dh >= 1 && (dw < width || dh < height) => {
+                let resampled = resample_area(&premultiplied, width, height, dw, dh);
+                (resampled, dw, dh)
+            }
+            _ => (premultiplied, width, height),
+        };
         // Minification is area-averaged on the CPU, so ship a box-filtered mip
         // chain and let the sampler pick the level the way pdfium's stretch
         // engine would.
@@ -2471,6 +2519,51 @@ impl Collector {
 /// Largest side libjpeg decodes in one go; anything bigger is scaled down.
 const JPEG_DECODE_MAX: u32 = 8192;
 
+/// Exact area-weighted resample of a premultiplied image, matching the way
+/// pdfium's stretch engine weights each destination pixel by the source
+/// overlap it covers.
+fn resample_area(rgba: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
+    let mut out = vec![0u8; dw * dh * 4];
+    for dy in 0..dh {
+        let y0 = dy as f64 * sh as f64 / dh as f64;
+        let y1 = (dy + 1) as f64 * sh as f64 / dh as f64;
+        let sy0 = y0.floor() as usize;
+        let sy1 = (y1.ceil() as usize).min(sh);
+        for dx in 0..dw {
+            let x0 = dx as f64 * sw as f64 / dw as f64;
+            let x1 = (dx + 1) as f64 * sw as f64 / dw as f64;
+            let sx0 = x0.floor() as usize;
+            let sx1 = (x1.ceil() as usize).min(sw);
+            let mut sum = [0.0f64; 4];
+            let mut weight = 0.0f64;
+            for sy in sy0..sy1 {
+                let wy = (y1.min((sy + 1) as f64) - y0.max(sy as f64)).max(0.0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                for sx in sx0..sx1 {
+                    let wx = (x1.min((sx + 1) as f64) - x0.max(sx as f64)).max(0.0);
+                    if wx <= 0.0 {
+                        continue;
+                    }
+                    let w = wx * wy;
+                    let offset = (sy * sw + sx) * 4;
+                    for channel in 0..4 {
+                        sum[channel] += w * f64::from(rgba[offset + channel]);
+                    }
+                    weight += w;
+                }
+            }
+            let offset = (dy * dw + dx) * 4;
+            for channel in 0..4 {
+                out[offset + channel] = (sum[channel] / weight.max(1e-9)).round() as u8;
+            }
+        }
+    }
+    out
+}
+
 /// Number of mip levels down to 1x1, capped at 12.
 fn mip_levels(width: u32, height: u32) -> u32 {
     let mut levels = 1;
@@ -2881,8 +2974,24 @@ fn decode_jpeg(image: &ImageData) -> Option<(Vec<u8>, u32, u32)> {
             }
         }
         PixelFormat::CMYK32 => {
+            // Adobe CMYK JPEGs store inverted samples (APP14 transform 2);
+            // the marker sits in the first APP14 segment.
+            let adobe = image
+                .data
+                .get(..512)
+                .map(|head| head.windows(5).any(|window| window == b"Adobe"))
+                .unwrap_or(false);
             for chunk in pixels.chunks_exact(4) {
-                let rgb = torcular_display::cmyk::to_rgb(chunk[0], chunk[1], chunk[2], chunk[3]);
+                let rgb = if adobe {
+                    torcular_display::cmyk::to_rgb(
+                        255 - chunk[0],
+                        255 - chunk[1],
+                        255 - chunk[2],
+                        255 - chunk[3],
+                    )
+                } else {
+                    torcular_display::cmyk::to_rgb(chunk[0], chunk[1], chunk[2], chunk[3])
+                };
                 rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
             }
         }

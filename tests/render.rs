@@ -102,3 +102,100 @@ fn gpu_render_matches_the_cpu_raster_coarsely() {
     assert!(mean_diff < 16.0, "coarse luma difference {mean_diff:.1}/255");
     assert!(corr > 0.70, "coarse luma correlation {corr:.3}");
 }
+
+#[test]
+fn gpu_image_pipeline_matches_the_cpu_raster() {
+    let Some(gpu) = torcular_gpu::GpuRenderer::new() else {
+        eprintln!("no wgpu adapter available; skipping the image comparison");
+        return;
+    };
+    let bytes = std::fs::read(fixture()).expect("fixture");
+    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let document = file.document().expect("document");
+    let info = torcular_content::document_info(&document).expect("page tree");
+    let page = info.pages[0].clone();
+    let search = torcular_content::FontSearch::default();
+    let mut interpreter = torcular_content::Interpreter::for_page_with_search(
+        &document,
+        page.object_id,
+        page.index,
+        page.page_box.clone(),
+        &search,
+    );
+    interpreter
+        .run_page(&document, page.object_id)
+        .expect("interpret page");
+    let (_, list) = interpreter.finish_page();
+    let images: Vec<torcular_display::DrawOp> = list
+        .ops
+        .iter()
+        .filter(|op| matches!(op, torcular_display::DrawOp::Image { .. }))
+        .cloned()
+        .collect();
+    assert!(!images.is_empty(), "fixture has images");
+    let image_list = torcular_display::DisplayList { ops: images };
+
+    let viewport = torcular_display::Viewport::from_page_box(&page.page_box, 72.0);
+    let (width, height) = (viewport.pixel_width(), viewport.pixel_height());
+    let frame = gpu.render(&image_list, width, height, viewport.transform());
+    let pixmap = torcular_render::render(&image_list, &viewport).expect("cpu image render");
+
+    let (w, h) = (width as usize, height as usize);
+    let mut gpu_luma = Vec::with_capacity(w * h);
+    let mut cpu_luma = Vec::with_capacity(w * h);
+    for (index, pixel) in pixmap.data().chunks_exact(4).enumerate() {
+        let alpha = u32::from(pixel[3]);
+        let value = (u32::from(pixel[0]) + u32::from(pixel[1]) + u32::from(pixel[2])) / 3;
+        cpu_luma.push(((value * alpha + 255 * (255 - alpha)) / 255) as f32);
+        let offset = index * 4;
+        let g = &frame.rgba[offset..offset + 4];
+        let ga = u32::from(g[3]);
+        let gv = (u32::from(g[0]) + u32::from(g[1]) + u32::from(g[2])) / 3;
+        gpu_luma.push(((gv * ga + 255 * (255 - ga)) / 255) as f32);
+    }
+    let count = (w * h) as f32;
+    let diff: f32 = cpu_luma
+        .iter()
+        .zip(&gpu_luma)
+        .map(|(a, b)| (a - b).abs())
+        .sum::<f32>()
+        / count;
+    eprintln!("gpu image: mean luma diff {diff:.2}");
+    // A 24x17 px logo is dominated by antialiased edges, so compare its
+    // geometry instead of its exact luma: every ink pixel must have the other
+    // renderer's ink within one pixel.
+    let ink = |values: &[f32]| -> Vec<(i32, i32)> {
+        let mut points = Vec::new();
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                if values[(y * w as i32 + x) as usize] < 200.0 {
+                    points.push((x, y));
+                }
+            }
+        }
+        points
+    };
+    let cpu_ink = ink(&cpu_luma);
+    let gpu_ink = ink(&gpu_luma);
+    eprintln!("gpu image: {} cpu ink, {} gpu ink", cpu_ink.len(), gpu_ink.len());
+    assert!(gpu_ink.len() > 20, "image ink found");
+    let near = |points: &[(i32, i32)], targets: &[(i32, i32)]| {
+        let mut hit = 0usize;
+        for (x, y) in points {
+            if targets
+                .iter()
+                .any(|(tx, ty)| (tx - x).abs() <= 1 && (ty - y).abs() <= 1)
+            {
+                hit += 1;
+            }
+        }
+        hit as f32 / points.len().max(1) as f32
+    };
+    let gpu_hit = near(&gpu_ink, &cpu_ink);
+    let cpu_hit = near(&cpu_ink, &gpu_ink);
+    assert!(gpu_hit > 0.95, "only {:.0}% of GPU image ink near CPU ink", gpu_hit * 100.0);
+    // Without MSAA the GPU leaves antialiased edge pixels lighter than the
+    // CPU's, so a few CPU ink pixels have no neighbour; the GPU must never
+    // invent ink away from the CPU's.
+    assert!(cpu_hit > 0.8, "only {:.0}% of CPU image ink near GPU ink", cpu_hit * 100.0);
+}

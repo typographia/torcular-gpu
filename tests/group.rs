@@ -1,0 +1,88 @@
+use torcular_display::{Affine, BlendMode, DisplayList, DrawOp, PathSegment};
+use torcular_layout::{Point, Rect};
+
+fn rect_path(left: f32, bottom: f32, right: f32, top: f32) -> Vec<PathSegment> {
+    let p = |x: f32, y: f32| Point {
+        x: (x * 1.0e6) as i64,
+        y: (y * 1.0e6) as i64,
+    };
+    vec![
+        PathSegment::MoveTo(p(left, bottom)),
+        PathSegment::LineTo(p(right, bottom)),
+        PathSegment::LineTo(p(right, top)),
+        PathSegment::LineTo(p(left, top)),
+        PathSegment::Close,
+    ]
+}
+
+fn rect(left: i64, bottom: i64, right: i64, top: i64) -> Rect {
+    Rect {
+        left,
+        bottom,
+        right,
+        top,
+    }
+}
+
+fn black_square() -> DrawOp {
+    DrawOp::Path {
+        segments: rect_path(2.0, 2.0, 8.0, 8.0),
+        bbox: rect(2_000_000, 2_000_000, 8_000_000, 8_000_000),
+        fill: Some([0.0, 0.0, 0.0, 1.0]),
+        stroke: None,
+        width: 0.0,
+        stroke_style: None,
+        even_odd: false,
+        glyph: None,
+        rect_aa: true,
+        blend: BlendMode::Normal,
+    }
+}
+
+#[test]
+fn group_opacity_composites_through_an_offscreen_buffer() {
+    let Some(gpu) = torcular_gpu::GpuRenderer::new() else {
+        eprintln!("no wgpu adapter available; skipping the group test");
+        return;
+    };
+    let group = DrawOp::Group {
+        alpha: 0.5,
+        blend: BlendMode::Normal,
+        isolated: true,
+        knockout: false,
+        gray: false,
+        ops: vec![black_square()],
+    };
+    let list = DisplayList { ops: vec![group] };
+    let frame = gpu.render(&list, 10, 10, Affine::IDENTITY);
+    let centre = |x: usize, y: usize| {
+        let offset = (y * 10 + x) * 4;
+        frame.rgba[offset]
+    };
+    let inside = centre(5, 5);
+    let outside = centre(0, 0);
+    eprintln!("group: inside {inside} outside {outside}");
+    assert_eq!(outside, 255, "paper stays white outside the group");
+    assert!(
+        (120..=136).contains(&inside),
+        "50% black over white should be ~127, got {inside}"
+    );
+}
+
+#[test]
+fn group_without_opacity_is_opaque() {
+    let Some(gpu) = torcular_gpu::GpuRenderer::new() else {
+        eprintln!("no wgpu adapter available; skipping the group test");
+        return;
+    };
+    let group = DrawOp::Group {
+        alpha: 1.0,
+        blend: BlendMode::Normal,
+        isolated: true,
+        knockout: false,
+        gray: false,
+        ops: vec![black_square()],
+    };
+    let frame = gpu.render(&DisplayList { ops: vec![group] }, 10, 10, Affine::IDENTITY);
+    assert_eq!(frame.rgba[(5 * 10 + 5) * 4], 0);
+}

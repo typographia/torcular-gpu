@@ -14,6 +14,7 @@ pollster = "0.4"
 lyon = "1.0"
 bytemuck = { version = "1", features = ["derive"] }
 skrifa = "0.45"
+jpeg-decoder = "0.3"
 rustc-hash = "2.1"
 
 [dev-dependencies]

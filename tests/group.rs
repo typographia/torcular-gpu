@@ -86,3 +86,23 @@ fn group_without_opacity_is_opaque() {
     let frame = gpu.render(&DisplayList { ops: vec![group] }, 10, 10, Affine::IDENTITY);
     assert_eq!(frame.rgba[(5 * 10 + 5) * 4], 0);
 }
+
+#[test]
+fn clip_op_scissors_to_its_bbox() {
+    let Some(gpu) = torcular_gpu::GpuRenderer::new() else {
+        eprintln!("no wgpu adapter available; skipping the clip test");
+        return;
+    };
+    let clip = DrawOp::Clip {
+        bbox: rect(2_000_000, 2_000_000, 6_000_000, 6_000_000),
+        segments: rect_path(2.0, 2.0, 6.0, 6.0),
+        even_odd: false,
+        stroke: None,
+        ops: vec![black_square()],
+    };
+    let frame = gpu.render(&DisplayList { ops: vec![clip] }, 10, 10, Affine::IDENTITY);
+    let at = |x: usize, y: usize| frame.rgba[(y * 10 + x) * 4];
+    assert_eq!(at(3, 3), 0, "inside the clip stays black");
+    assert_eq!(at(7, 7), 255, "the square outside the clip is cut");
+    assert_eq!(at(1, 1), 255, "left of the clip stays white");
+}

@@ -22,6 +22,7 @@ use torcular_display::{
     Affine, BlendMode, DisplayList, DrawOp, ImageColorSpace, ImageData, ImageFilter, PathSegment,
     StrokeCap, StrokeJoin,
 };
+use torcular_layout::Rect;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -53,32 +54,36 @@ pub struct GpuRenderer {
     linear_sampler: wgpu::Sampler,
     nearest_sampler: wgpu::Sampler,
     texture_layout: wgpu::BindGroupLayout,
+    max_texture: u32,
 }
 
 /// Device-independent draw commands collected from a DisplayList.
 enum Cmd {
-    Solid(Vec<SolidVertex>),
+    Solid(Vec<SolidVertex>, Option<[u32; 4]>),
     Image {
         image: Arc<ImageData>,
         corners: [[f32; 2]; 4],
         uvs: [[f32; 2]; 4],
         alpha: f32,
+        scissor: Option<[u32; 4]>,
     },
     Group {
         cmds: Vec<Cmd>,
         alpha: f32,
+        scissor: Option<[u32; 4]>,
     },
 }
 
 /// Commands with images uploaded and groups rendered offscreen.
 enum Prepared {
-    Solid(Vec<SolidVertex>),
+    Solid(Vec<SolidVertex>, Option<[u32; 4]>),
     Texture {
         texture: wgpu::Texture,
         sampler: wgpu::Sampler,
         alpha: f32,
         corners: [[f32; 2]; 4],
         uvs: [[f32; 2]; 4],
+        scissor: Option<[u32; 4]>,
     },
 }
 
@@ -89,6 +94,8 @@ struct Collector {
     warnings: Vec<String>,
     cmds: Vec<Cmd>,
     pending: Vec<SolidVertex>,
+    pending_scissor: Option<[u32; 4]>,
+    scissor: Option<[u32; 4]>,
 }
 
 impl GpuRenderer {
@@ -99,11 +106,12 @@ impl GpuRenderer {
             compatible_surface: None,
             force_fallback_adapter: false,
         }))?;
+        let limits = adapter.limits();
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("torcular-gpu"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults(),
+                required_limits: limits.clone(),
                 memory_hints: wgpu::MemoryHints::Performance,
             },
             None,
@@ -175,7 +183,10 @@ impl GpuRenderer {
                 ..Default::default()
             },
             depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: SAMPLES,
+                ..Default::default()
+            },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_solid"),
@@ -223,7 +234,10 @@ impl GpuRenderer {
                 ..Default::default()
             },
             depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: SAMPLES,
+                ..Default::default()
+            },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_textured"),
@@ -257,6 +271,7 @@ impl GpuRenderer {
             linear_sampler,
             nearest_sampler,
             texture_layout,
+            max_texture: limits.max_texture_dimension_2d.min(16384),
         })
     }
 
@@ -275,6 +290,8 @@ impl GpuRenderer {
             warnings: Vec::new(),
             cmds: Vec::new(),
             pending: Vec::new(),
+            pending_scissor: None,
+            scissor: None,
         };
         collector.emit(&list.ops);
         collector.flush();
@@ -351,17 +368,20 @@ impl GpuRenderer {
         let mut out = Vec::with_capacity(cmds.len());
         for cmd in cmds {
             match cmd {
-                Cmd::Solid(vertices) => out.push(Prepared::Solid(vertices.clone())),
+                Cmd::Solid(vertices, scissor) => {
+                    out.push(Prepared::Solid(vertices.clone(), *scissor))
+                }
                 Cmd::Image {
                     image,
                     corners,
                     uvs,
                     alpha,
+                    scissor,
                 } => {
-                    let Some(rgba) = decode_rgba(image) else {
+                    let Some((rgba, tex_width, tex_height)) = decode_rgba(image) else {
                         continue;
                     };
-                    let texture = self.upload_image(&rgba, image.width, image.height);
+                    let texture = self.upload_image(&rgba, tex_width, tex_height);
                     let sampler = if image.interpolate {
                         self.linear_sampler.clone()
                     } else {
@@ -373,9 +393,14 @@ impl GpuRenderer {
                         alpha: *alpha,
                         corners: *corners,
                         uvs: *uvs,
+                        scissor: *scissor,
                     });
                 }
-                Cmd::Group { cmds: inner, alpha } => {
+                Cmd::Group {
+                    cmds: inner,
+                    alpha,
+                    scissor,
+                } => {
                     let prepared = self.prepare(inner, width, height);
                     let texture = self.create_target(width, height, true);
                     self.draw(&texture, &prepared, false);
@@ -392,6 +417,7 @@ impl GpuRenderer {
                             ndc(w, h, width, height),
                         ],
                         uvs: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+                        scissor: *scissor,
                     });
                 }
             }
@@ -401,6 +427,17 @@ impl GpuRenderer {
 
     fn draw(&self, target: &wgpu::Texture, prepared: &[Prepared], paper: bool) {
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let multisampled = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("torcular-gpu-msaa"),
+            size: target.size(),
+            mip_level_count: 1,
+            sample_count: SAMPLES,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let msaa_view = multisampled.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
@@ -408,8 +445,8 @@ impl GpuRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("torcular-gpu-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
+                    view: &msaa_view,
+                    resolve_target: Some(&view),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(if paper {
                             wgpu::Color {
@@ -428,9 +465,30 @@ impl GpuRenderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            let mut current: Option<[u32; 4]> = None;
             for item in prepared {
+                let scissor = match item {
+                    Prepared::Solid(_, scissor) => *scissor,
+                    Prepared::Texture { scissor, .. } => *scissor,
+                };
+                if scissor != current {
+                    current = scissor;
+                    match scissor {
+                        Some([x, y, w, h]) if w > 0 && h > 0 => {
+                            pass.set_scissor_rect(x, y, w, h);
+                        }
+                        _ => {
+                            // Restore the full attachment.
+                            let size = target.size();
+                            pass.set_scissor_rect(0, 0, size.width, size.height);
+                        }
+                    }
+                }
+                if matches!(scissor, Some([_, _, 0, _])) || matches!(scissor, Some([_, _, _, 0])) {
+                    continue;
+                }
                 match item {
-                    Prepared::Solid(vertices) => {
+                    Prepared::Solid(vertices, _) => {
                         if vertices.is_empty() {
                             continue;
                         }
@@ -452,6 +510,7 @@ impl GpuRenderer {
                         alpha,
                         corners,
                         uvs,
+                        scissor: _,
                     } => {
                         let texture_view =
                             texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -520,7 +579,6 @@ impl GpuRenderer {
     }
 
     fn upload_image(&self, rgba: &[u8], width: u32, height: u32) -> wgpu::Texture {
-        let texture = self.create_target(width.max(1), height.max(1), true);
         // Images decode straight; premultiply so the one blend state stays
         // correct for solids, images and group buffers alike.
         let mut premultiplied = Vec::with_capacity(rgba.len());
@@ -531,12 +589,15 @@ impl GpuRenderer {
             premultiplied.push(((u32::from(pixel[2]) * a + 127) / 255) as u8);
             premultiplied.push(pixel[3]);
         }
+        let (premultiplied, width, height) =
+            shrink_to_fit(premultiplied, width.max(1), height.max(1), self.max_texture);
+        let texture = self.create_target(width, height, true);
         // write_texture wants a 256-byte row alignment on some backends, so
         // stage into a padded buffer first.
-        let row = width.max(1) as usize * 4;
+        let row = width as usize * 4;
         let padded_row = row.div_ceil(256) * 256;
-        let mut staged = vec![0u8; padded_row * height.max(1) as usize];
-        for y in 0..height.max(1) as usize {
+        let mut staged = vec![0u8; padded_row * height as usize];
+        for y in 0..height as usize {
             staged[y * padded_row..y * padded_row + row]
                 .copy_from_slice(&premultiplied[y * row..(y + 1) * row]);
         }
@@ -551,11 +612,11 @@ impl GpuRenderer {
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(padded_row as u32),
-                rows_per_image: Some(height.max(1)),
+                rows_per_image: Some(height),
             },
             wgpu::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
+                width,
+                height,
                 depth_or_array_layers: 1,
             },
         );
@@ -570,6 +631,9 @@ fn ndc(x: f32, y: f32, width: u32, height: u32) -> [f32; 2] {
         1.0 - y / height as f32 * 2.0,
     ]
 }
+
+/// Antialiasing sample count for every offscreen pass.
+const SAMPLES: u32 = 4;
 
 fn premultiplied_blend() -> wgpu::BlendState {
     wgpu::BlendState {
@@ -598,12 +662,15 @@ impl Collector {
             return;
         }
         let vertices = std::mem::take(&mut self.pending);
-        self.cmds.push(Cmd::Solid(vertices));
+        self.cmds.push(Cmd::Solid(vertices, self.pending_scissor));
     }
 
     fn push_triangle(&mut self, a: (f32, f32), b: (f32, f32), c: (f32, f32), colour: [f32; 4]) {
         for (x, y) in [a, b, c] {
             let (dx, dy) = self.transform.map(x, y);
+            if self.pending.is_empty() {
+                self.pending_scissor = self.scissor;
+            }
             self.pending.push(SolidVertex {
                 position: ndc(dx, dy, self.width, self.height),
                 colour: premultiply(colour),
@@ -659,10 +726,9 @@ impl Collector {
                     if image.image_mask || image.mask_image.is_some() {
                         self.warn("stencil image masks are not applied by the GPU backend");
                     }
-                    if image.mask_ranges.is_some() {
-                        self.warn("colour-key image masks are not applied by the GPU backend");
-                    }
+
                     self.flush();
+                    let scissor = self.scissor;
                     let m = *matrix;
                     let corner = |u: f32, v: f32| {
                         let x = m[0] * u + m[2] * v + m[4];
@@ -680,8 +746,9 @@ impl Collector {
                             corner(0.0, 1.0),
                             corner(1.0, 1.0),
                         ],
-                        uvs: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+                        uvs: [[0.0, 1.0], [1.0, 1.0], [0.0, 0.0], [1.0, 0.0]],
                         alpha: *alpha,
+                        scissor,
                     });
                 }
                 DrawOp::TilingPattern { .. } => self.warn("tiling patterns are not rasterised"),
@@ -706,6 +773,8 @@ impl Collector {
                         warnings: Vec::new(),
                         cmds: Vec::new(),
                         pending: Vec::new(),
+                        pending_scissor: None,
+                        scissor: None,
                     };
                     inner.emit(ops);
                     inner.flush();
@@ -713,9 +782,11 @@ impl Collector {
                         self.warn(&warning);
                     }
                     self.flush();
+                    let scissor = self.scissor;
                     self.cmds.push(Cmd::Group {
                         cmds: inner.cmds,
                         alpha: *alpha,
+                        scissor,
                     });
                 }
                 DrawOp::CmykGroup { cmy, .. } => {
@@ -730,12 +801,63 @@ impl Collector {
                     self.warn("stencil masks are approximated by painting the content");
                     self.emit(ops);
                 }
-                DrawOp::Clip { ops, .. } => {
-                    self.warn("clips are approximated by their bounding box");
+                DrawOp::Clip {
+                    bbox,
+                    segments,
+                    stroke,
+                    ops,
+                    ..
+                } => {
+                    if stroke.is_some() {
+                        self.warn("stroke clips are approximated by their bounding box");
+                    }
+                    if !segments.is_empty() && !is_axis_aligned_rect(segments, *bbox) {
+                        self.warn("non-rectangular clips are approximated by their bounding box");
+                    }
+                    let Some(rect) = self.clip_rect(*bbox) else {
+                        continue;
+                    };
+                    let Some(clip) = intersect(rect, self.scissor) else {
+                        continue;
+                    };
+                    self.flush();
+                    let saved = self.scissor;
+                    self.scissor = Some(clip);
                     self.emit(ops);
+                    self.flush();
+                    self.scissor = saved;
                 }
             }
         }
+    }
+
+    /// The device-pixel rect a clip bbox covers, clamped to the page.
+    fn clip_rect(&self, bbox: Rect) -> Option<[u32; 4]> {
+        let corners = [
+            (bbox.left as f32 / 1.0e6, bbox.bottom as f32 / 1.0e6),
+            (bbox.right as f32 / 1.0e6, bbox.bottom as f32 / 1.0e6),
+            (bbox.left as f32 / 1.0e6, bbox.top as f32 / 1.0e6),
+            (bbox.right as f32 / 1.0e6, bbox.top as f32 / 1.0e6),
+        ];
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for (x, y) in corners {
+            let (dx, dy) = self.transform.map(x, y);
+            min_x = min_x.min(dx);
+            min_y = min_y.min(dy);
+            max_x = max_x.max(dx);
+            max_y = max_y.max(dy);
+        }
+        let left = min_x.floor().max(0.0) as u32;
+        let top = min_y.floor().max(0.0) as u32;
+        let right = max_x.ceil().min(self.width as f32) as u32;
+        let bottom = max_y.ceil().min(self.height as f32) as u32;
+        if right <= left || bottom <= top {
+            return None;
+        }
+        Some([left, top, right - left, bottom - top])
     }
 
     fn fill_path(&mut self, segments: &[PathSegment], colour: [f32; 4], even_odd: bool) {
@@ -868,6 +990,64 @@ impl Collector {
     }
 }
 
+/// Largest side libjpeg decodes in one go; anything bigger is scaled down.
+const JPEG_DECODE_MAX: u32 = 8192;
+
+/// Halves a premultiplied image until both sides fit the device limit.
+fn shrink_to_fit(mut rgba: Vec<u8>, mut width: u32, mut height: u32, max: u32) -> (Vec<u8>, u32, u32) {
+    while width > max || height > max {
+        let next_width = (width / 2).max(1);
+        let next_height = (height / 2).max(1);
+        let mut next = Vec::with_capacity((next_width * next_height * 4) as usize);
+        for y in 0..next_height {
+            for x in 0..next_width {
+                let x0 = (x * width / next_width).min(width - 1);
+                let y0 = (y * height / next_height).min(height - 1);
+                let offset = ((y0 * width + x0) * 4) as usize;
+                next.extend_from_slice(&rgba[offset..offset + 4]);
+            }
+        }
+        rgba = next;
+        width = next_width;
+        height = next_height;
+    }
+    (rgba, width, height)
+}
+
+/// Intersects two device rects given as (x, y, width, height).
+fn intersect(a: [u32; 4], b: Option<[u32; 4]>) -> Option<[u32; 4]> {
+    let Some(b) = b else {
+        return Some(a);
+    };
+    let left = a[0].max(b[0]);
+    let top = a[1].max(b[1]);
+    let right = (a[0] + a[2]).min(b[0] + b[2]);
+    let bottom = (a[1] + a[3]).min(b[1] + b[3]);
+    if right <= left || bottom <= top {
+        return None;
+    }
+    Some([left, top, right - left, bottom - top])
+}
+
+/// A clip path that is exactly an axis-aligned rectangle in page space.
+fn is_axis_aligned_rect(segments: &[PathSegment], bbox: Rect) -> bool {
+    let mut points = Vec::new();
+    for segment in segments {
+        match segment {
+            PathSegment::MoveTo(p) | PathSegment::LineTo(p) => points.push((p.x, p.y)),
+            PathSegment::Close => {}
+            PathSegment::CubicTo { .. } => return false,
+        }
+    }
+    if points.len() != 4 {
+        return false;
+    }
+    let (left, right, bottom, top) = (bbox.left, bbox.right, bbox.bottom, bbox.top);
+    points
+        .iter()
+        .all(|(x, y)| (*x == left || *x == right) && (*y == bottom || *y == top))
+}
+
 fn premultiply(colour: [f32; 4]) -> [f32; 4] {
     [
         colour[0] * colour[3],
@@ -877,20 +1057,20 @@ fn premultiply(colour: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-fn decode_rgba(image: &ImageData) -> Option<Vec<u8>> {
-    let mut rgba = match &image.filter {
+fn decode_rgba(image: &ImageData) -> Option<(Vec<u8>, u32, u32)> {
+    let (mut rgba, width, height) = match &image.filter {
         ImageFilter::Dct => decode_jpeg(image)?,
-        ImageFilter::Raw => samples_to_rgba(image)?,
+        ImageFilter::Raw => (samples_to_rgba(image)?, image.width, image.height),
         _ => return None,
     };
     if let Some(smask) = &image.smask {
-        let alpha = mask_alpha(smask, image.width, image.height)?;
+        let alpha = mask_alpha(smask, width, height)?;
         for (index, pixel) in rgba.chunks_exact_mut(4).enumerate() {
             let value = alpha[index];
             pixel[3] = ((u32::from(pixel[3]) * u32::from(value) + 127) / 255) as u8;
         }
     }
-    Some(rgba)
+    Some((rgba, width, height))
 }
 
 /// Samples an /SMask as an 8-bit alpha plane, nearest-scaled to the base
@@ -926,9 +1106,27 @@ fn mask_alpha(mask: &ImageData, width: u32, height: u32) -> Option<Vec<u8>> {
     Some(alpha)
 }
 
-fn decode_jpeg(image: &ImageData) -> Option<Vec<u8>> {
+fn decode_jpeg(image: &ImageData) -> Option<(Vec<u8>, u32, u32)> {
     use jpeg_decoder::PixelFormat;
     let mut decoder = jpeg_decoder::Decoder::new(image.data.as_slice());
+    // A 40000 px scan would be a multi-gigabyte RGBA buffer; let libjpeg
+    // decode at 1/2..1/8 scale instead, the way pdfium downsamples at paint
+    // time.
+    decoder.read_info().ok()?;
+    let info = decoder.info()?;
+    let (mut width, mut height) = (u32::from(info.width), u32::from(info.height));
+    if width.max(height) > JPEG_DECODE_MAX {
+        for divisor in [2u32, 4, 8] {
+            let sw = width.div_ceil(divisor);
+            let sh = height.div_ceil(divisor);
+            if sw.max(sh) <= JPEG_DECODE_MAX {
+                decoder.scale(sw as u16, sh as u16).ok()?;
+                width = sw;
+                height = sh;
+                break;
+            }
+        }
+    }
     let pixels = decoder.decode().ok()?;
     let info = decoder.info()?;
     let width = info.width as usize;
@@ -953,13 +1151,24 @@ fn decode_jpeg(image: &ImageData) -> Option<Vec<u8>> {
         }
         _ => return None,
     }
-    Some(rgba)
+    Some((rgba, width as u32, height as u32))
 }
 
 fn samples_to_rgba(image: &ImageData) -> Option<Vec<u8>> {
     if image.bits_per_component != 8 {
         return None;
     }
+    let keyed = |sample: &[u8]| -> bool {
+        let Some(ranges) = &image.mask_ranges else {
+            return false;
+        };
+        ranges.chunks_exact(2).any(|range| {
+            let (lo, hi) = (range[0], range[1]);
+            sample
+                .iter()
+                .all(|value| i64::from(*value) >= lo && i64::from(*value) <= hi)
+        })
+    };
     let width = image.width as usize;
     let height = image.height as usize;
     let data = image.data.as_slice();
@@ -978,7 +1187,8 @@ fn samples_to_rgba(image: &ImageData) -> Option<Vec<u8>> {
                 return None;
             }
             for chunk in data[..width * height * 3].chunks_exact(3) {
-                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+                let alpha = if keyed(chunk) { 0 } else { 255 };
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], alpha]);
             }
         }
         ImageColorSpace::Cmyk => {
@@ -997,7 +1207,8 @@ fn samples_to_rgba(image: &ImageData) -> Option<Vec<u8>> {
             }
             for index in &data[..width * height] {
                 let rgb = palette.get(usize::from(*index))?;
-                out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                let alpha = if keyed(&[*index]) { 0 } else { 255 };
+                out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], alpha]);
             }
         }
     }

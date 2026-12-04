@@ -143,6 +143,9 @@ fn corpus_ssim() {
             page.page_box.clone(),
             &search,
         );
+        // Compare like with like: the GPU receives outlines, so the CPU
+        // reference must be generated from the same list.
+        interpreter.set_paint_glyphs(false);
         if interpreter.run_page(&document, page.object_id).is_err() {
             continue;
         }

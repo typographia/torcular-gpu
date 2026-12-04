@@ -19,8 +19,8 @@ use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use torcular_display::{
-    Affine, BlendMode, DisplayList, DrawOp, ImageColorSpace, ImageData, ImageFilter, PathSegment,
-    ShadingData, ShadingKind, StrokeCap, StrokeJoin,
+    Affine, BlendMode, DisplayList, DrawOp, GlyphSnap, ImageColorSpace, ImageData, ImageFilter,
+    PathSegment, ShadingData, ShadingKind, StrokeCap, StrokeJoin,
 };
 use torcular_layout::Rect;
 
@@ -170,6 +170,75 @@ struct Collector {
     pending_blend: BlendKind,
     current_blend: BlendKind,
     scissor: Option<[u32; 4]>,
+    glyph_run: Option<u32>,
+    glyph_paths: Vec<GlyphPath>,
+}
+
+struct GlyphPath {
+    segments: Vec<PathSegment>,
+    fill: Option<[f32; 4]>,
+    stroke: Option<[f32; 4]>,
+    width: f32,
+    style: Option<Arc<torcular_display::StrokeStyle>>,
+    even_odd: bool,
+    blend: BlendKind,
+    snap: GlyphSnap,
+}
+
+/// Device-pixel shifts for one run, following pdfium's AdjustGlyphSpace the
+/// same way the CPU rasteriser does.
+fn glyph_shifts(snaps: &[GlyphSnap], transform: Affine) -> Vec<(f32, f32)> {
+    let mut shifts = vec![(0.0, 0.0); snaps.len()];
+    if snaps.is_empty() {
+        return shifts;
+    }
+    if snaps[0].size * transform.sx > 50.0 {
+        return shifts;
+    }
+    let device: Vec<(f32, f32)> = snaps
+        .iter()
+        .map(|snap| {
+            transform.map(snap.origin.x as f32 / 1.0e6, snap.origin.y as f32 / 1.0e6)
+        })
+        .collect();
+    let mut snapped: Vec<(i32, i32)> = device
+        .iter()
+        .map(|point| (point.0.round() as i32, point.1.round() as i32))
+        .collect();
+    let vertical = snapped.last().map(|last| last.0) == snapped.first().map(|first| first.0);
+    let same_row = snapped.last().map(|last| last.1) == snapped.first().map(|first| first.1);
+    if vertical || same_row {
+        for index in (2..snaps.len()).rev() {
+            let (next, current) = (snapped[index], snapped[index - 1]);
+            let (next_int, current_int) = if vertical {
+                (next.1, current.1)
+            } else {
+                (next.0, current.0)
+            };
+            let (next_f, current_f) = if vertical {
+                (device[index].1, device[index - 1].1)
+            } else {
+                (device[index].0, device[index - 1].0)
+            };
+            let space = next_int - current_int;
+            let error = (next_f - current_f).abs() - (space as f32).abs();
+            if error > 0.5 {
+                let adjust = if space > 0 { -1 } else { 1 };
+                if vertical {
+                    snapped[index - 1].1 += adjust;
+                } else {
+                    snapped[index - 1].0 += adjust;
+                }
+            }
+        }
+    }
+    for (index, shift) in shifts.iter_mut().enumerate() {
+        *shift = (
+            snapped[index].0 as f32 - device[index].0,
+            snapped[index].1 as f32 - device[index].1,
+        );
+    }
+    shifts
 }
 
 impl GpuRenderer {
@@ -488,6 +557,8 @@ impl GpuRenderer {
             pending_blend: BlendKind::Normal,
             current_blend: BlendKind::Normal,
             scissor: None,
+            glyph_run: None,
+            glyph_paths: Vec::new(),
         };
         collector.emit(&list.ops);
         collector.flush();
@@ -691,6 +762,8 @@ impl GpuRenderer {
                         pending_blend: BlendKind::Normal,
                         current_blend: BlendKind::Normal,
                         scissor: None,
+                        glyph_run: None,
+                        glyph_paths: Vec::new(),
                     };
                     cell.emit(&pattern.cell.ops);
                     cell.flush();
@@ -1950,7 +2023,44 @@ impl Collector {
         }
     }
 
+    fn flush_glyph_paths(&mut self) {
+        self.glyph_run = None;
+        if self.glyph_paths.is_empty() {
+            return;
+        }
+        let paths = std::mem::take(&mut self.glyph_paths);
+        let snaps: Vec<GlyphSnap> = paths.iter().map(|path| path.snap.clone()).collect();
+        let shifts = glyph_shifts(&snaps, self.transform);
+        let inverse = self.transform.invert();
+        for (path, shift) in paths.into_iter().zip(shifts) {
+            let (dx, dy) = match inverse {
+                Some(inverse) => {
+                    let moved = inverse.map(shift.0, shift.1);
+                    let zero = inverse.map(0.0, 0.0);
+                    (
+                        ((moved.0 - zero.0) * 1.0e6).round() as i64,
+                        ((moved.1 - zero.1) * 1.0e6).round() as i64,
+                    )
+                }
+                None => (0, 0),
+            };
+            let segments: Vec<PathSegment> = path
+                .segments
+                .iter()
+                .map(|segment| translate_segment(segment, dx, dy))
+                .collect();
+            self.current_blend = path.blend;
+            if let Some(colour) = path.fill {
+                self.fill_path(&segments, colour, path.even_odd);
+            }
+            if let Some(colour) = path.stroke {
+                self.stroke_path(&segments, colour, path.width, path.style.as_deref());
+            }
+        }
+    }
+
     fn flush(&mut self) {
+        self.flush_glyph_paths();
         if self.pending.is_empty() {
             return;
         }
@@ -1978,6 +2088,13 @@ impl Collector {
 
     fn emit(&mut self, ops: &[DrawOp]) {
         for op in ops {
+            let same_run = matches!(
+                op,
+                DrawOp::Path { glyph: Some(snap), .. } if Some(snap.run) == self.glyph_run
+            );
+            if !same_run {
+                self.flush_glyph_paths();
+            }
             // Blend modes the fixed-function pipelines cannot express go
             // through the backdrop shader as a one-child group.
             if let Some(mode) = shader_blend(op) {
@@ -1993,6 +2110,8 @@ impl Collector {
                         pending_blend: BlendKind::Normal,
                         current_blend: BlendKind::Normal,
                         scissor: None,
+                        glyph_run: None,
+                        glyph_paths: Vec::new(),
                     };
                     inner.emit(std::slice::from_ref(&inner_op));
                     inner.flush();
@@ -2020,9 +2139,31 @@ impl Collector {
                     width,
                     stroke_style,
                     even_odd,
+                    glyph,
                     blend,
                     ..
                 } => {
+                    let kind = BlendKind::of(*blend).unwrap_or(BlendKind::Normal);
+                    if let Some(snap) = glyph {
+                        // Text paths carry the run's snapping data; hold them
+                        // until the run ends so AdjustGlyphSpace can shift the
+                        // whole run the way the CPU rasteriser does.
+                        if self.glyph_run != Some(snap.run) {
+                            self.flush_glyph_paths();
+                            self.glyph_run = Some(snap.run);
+                        }
+                        self.glyph_paths.push(GlyphPath {
+                            segments: segments.clone(),
+                            fill: *fill,
+                            stroke: *stroke,
+                            width: *width,
+                            style: stroke_style.clone(),
+                            even_odd: *even_odd,
+                            blend: kind,
+                            snap: snap.clone(),
+                        });
+                        continue;
+                    }
                     match BlendKind::of(*blend) {
                         Some(kind) => self.current_blend = kind,
                         None => self.warn(
@@ -2172,6 +2313,8 @@ impl Collector {
                             pending_blend: BlendKind::Normal,
                             current_blend: BlendKind::Normal,
                             scissor: None,
+                            glyph_run: None,
+                            glyph_paths: Vec::new(),
                         };
                         inner.emit(ops);
                         inner.flush();
@@ -2227,6 +2370,8 @@ impl Collector {
                         pending_blend: BlendKind::Normal,
                         current_blend: BlendKind::Normal,
                         scissor: None,
+                        glyph_run: None,
+                        glyph_paths: Vec::new(),
                     };
                     mask_build.emit(&mask.ops);
                     mask_build.flush();
@@ -2244,6 +2389,8 @@ impl Collector {
                         pending_blend: BlendKind::Normal,
                         current_blend: BlendKind::Normal,
                         scissor: None,
+                        glyph_run: None,
+                        glyph_paths: Vec::new(),
                     };
                     content.emit(ops);
                     content.flush();
@@ -2282,6 +2429,8 @@ impl Collector {
                         pending_blend: BlendKind::Normal,
                         current_blend: BlendKind::Normal,
                         scissor: None,
+                        glyph_run: None,
+                        glyph_paths: Vec::new(),
                     };
                     content.emit(ops);
                     content.flush();
@@ -2851,6 +3000,27 @@ fn is_axis_aligned_rect(segments: &[PathSegment], bbox: Rect) -> bool {
     points
         .iter()
         .all(|(x, y)| (*x == left || *x == right) && (*y == bottom || *y == top))
+}
+
+fn translate_segment(segment: &PathSegment, dx: i64, dy: i64) -> PathSegment {
+    let shift = |point: torcular_layout::Point| torcular_layout::Point {
+        x: point.x + dx,
+        y: point.y + dy,
+    };
+    match segment {
+        PathSegment::MoveTo(point) => PathSegment::MoveTo(shift(*point)),
+        PathSegment::LineTo(point) => PathSegment::LineTo(shift(*point)),
+        PathSegment::CubicTo {
+            control1,
+            control2,
+            to,
+        } => PathSegment::CubicTo {
+            control1: shift(*control1),
+            control2: shift(*control2),
+            to: shift(*to),
+        },
+        PathSegment::Close => PathSegment::Close,
+    }
 }
 
 fn premultiply(colour: [f32; 4]) -> [f32; 4] {

@@ -115,11 +115,17 @@ fn corpus_ssim() {
         eprintln!("no wgpu adapter available; skipping the SSIM measurement");
         return;
     };
+    let only = std::env::var("TORCULAR_SSIM_ONLY").ok();
     let mut measured = 0;
     let mut below = Vec::new();
     let mut min = (1.0f64, String::new());
     let start = Instant::now();
     for name in PAGES {
+        if let Some(only) = &only {
+            if !name.contains(only.as_str()) {
+                continue;
+            }
+        }
         let Some(path) = corpus(name) else {
             eprintln!("{name}: missing");
             continue;
@@ -173,6 +179,8 @@ fn corpus_ssim() {
     }
     // The 0.995 exit gate is not met yet; the floor catches regressions while
     // the table shows where the remaining gaps are.
-    assert!(measured >= 14, "expected at least 14 pages, measured {measured}");
+    if only.is_none() {
+        assert!(measured >= 14, "expected at least 14 pages, measured {measured}");
+    }
     assert!(min.0 >= 0.70, "page {} dropped to {:.4}", min.1, min.0);
 }

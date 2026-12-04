@@ -59,6 +59,7 @@ pub struct GpuRenderer {
     blend_params_layout: wgpu::BindGroupLayout,
     linear_sampler: wgpu::Sampler,
     nearest_sampler: wgpu::Sampler,
+    nearest_min_sampler: wgpu::Sampler,
     repeat_sampler: wgpu::Sampler,
     texture_layout: wgpu::BindGroupLayout,
     max_texture: u32,
@@ -74,6 +75,7 @@ enum Cmd {
         uvs: [[f32; 2]; 4],
         tint: [f32; 4],
         blend: BlendKind,
+        minify: bool,
         scissor: Option<[u32; 4]>,
     },
     Group {
@@ -347,6 +349,15 @@ impl GpuRenderer {
             min_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
         });
+        // /Interpolate false still area-averages when minifying (pdfium's
+        // stretch engine); only magnification is nearest.
+        let nearest_min_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("torcular-gpu-nearest-min"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("torcular-gpu-repeat"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -367,6 +378,15 @@ impl GpuRenderer {
             label: Some("torcular-gpu-nearest"),
             mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        // /Interpolate false still area-averages when minifying (pdfium's
+        // stretch engine); only magnification is nearest.
+        let nearest_min_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("torcular-gpu-nearest-min"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
         let repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -441,6 +461,7 @@ impl GpuRenderer {
             blend_params_layout,
             linear_sampler,
             nearest_sampler,
+            nearest_min_sampler,
             repeat_sampler,
             texture_layout,
             max_texture: limits.max_texture_dimension_2d.min(16384),
@@ -557,6 +578,7 @@ impl GpuRenderer {
                     uvs,
                     tint,
                     blend,
+                    minify,
                     scissor,
                 } => {
                     let Some((rgba, tex_width, tex_height)) = decode_rgba(image) else {
@@ -565,6 +587,8 @@ impl GpuRenderer {
                     let texture = self.upload_image(&rgba, tex_width, tex_height);
                     let sampler = if image.interpolate {
                         self.linear_sampler.clone()
+                    } else if *minify {
+                        self.nearest_min_sampler.clone()
                     } else {
                         self.nearest_sampler.clone()
                     };
@@ -1487,35 +1511,61 @@ impl GpuRenderer {
         }
         let (premultiplied, width, height) =
             shrink_to_fit(premultiplied, width.max(1), height.max(1), self.max_texture);
-        let texture = self.create_target(width, height, true);
-        // write_texture wants a 256-byte row alignment on some backends, so
-        // stage into a padded buffer first.
-        let row = width as usize * 4;
-        let padded_row = row.div_ceil(256) * 256;
-        let mut staged = vec![0u8; padded_row * height as usize];
-        for y in 0..height as usize {
-            staged[y * padded_row..y * padded_row + row]
-                .copy_from_slice(&premultiplied[y * row..(y + 1) * row]);
-        }
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &staged,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(padded_row as u32),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
+        // Minification is area-averaged on the CPU, so ship a box-filtered mip
+        // chain and let the sampler pick the level the way pdfium's stretch
+        // engine would.
+        let levels = mip_levels(width, height);
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("torcular-gpu-image"),
+            size: wgpu::Extent3d {
                 width,
                 height,
                 depth_or_array_layers: 1,
             },
-        );
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let (mut level_data, mut level_width, mut level_height) = (premultiplied, width, height);
+        for level in 0..levels {
+            // write_texture wants a 256-byte row alignment on some backends,
+            // so stage into a padded buffer first.
+            let row = level_width as usize * 4;
+            let padded_row = row.div_ceil(256) * 256;
+            let mut staged = vec![0u8; padded_row * level_height as usize];
+            for y in 0..level_height as usize {
+                staged[y * padded_row..y * padded_row + row]
+                    .copy_from_slice(&level_data[y * row..(y + 1) * row]);
+            }
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: level,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &staged,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row as u32),
+                    rows_per_image: Some(level_height),
+                },
+                wgpu::Extent3d {
+                    width: level_width,
+                    height: level_height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            if level + 1 < levels {
+                (level_data, level_width, level_height) =
+                    halve(&level_data, level_width, level_height);
+            }
+        }
         texture
     }
 }
@@ -1993,6 +2043,18 @@ impl Collector {
                             [*alpha, *alpha, *alpha, *alpha]
                         },
                         blend: kind,
+                        // pdfium area-averages minification whether or not
+                        // /Interpolate is set; magnification follows it.
+                        minify: {
+                            let device_width = m[0].abs() * image.width as f32 * self.transform.sx;
+                            let device_height = m[3].abs() * image.height as f32 * self.transform.sy;
+                            let minified = device_width < image.width as f32
+                                || device_height < image.height as f32;
+                            // pdfium pre-downsamples large scans at decode time
+                            // and samples nearest; small images go through the
+                            // stretch engine's area averaging.
+                            minified && image.width.max(image.height) <= 256
+                        },
                         scissor,
                     });
                 }
@@ -2348,9 +2410,22 @@ impl Collector {
         face_index: u32,
         gid: u32,
         linear: [f32; 4],
-        origin: torcular_layout::Point,
+        mut origin: torcular_layout::Point,
         colour: [f32; 4],
     ) {
+        // pdfium's AdjustGlyphSpace puts a glyph origin on the device grid;
+        // round it the same way so the tessellated outline sits on the pixels
+        // the CPU rasteriser would use.
+        let (dx, dy) = self.transform.map(
+            origin.x as f32 / 1.0e6,
+            origin.y as f32 / 1.0e6,
+        );
+        if let Some(inverse) = self.transform.invert() {
+            let (rx, ry) = (dx.round(), dy.round());
+            let (px, py) = inverse.map(rx, ry);
+            origin.x = (px * 1.0e6).round() as i64;
+            origin.y = (py * 1.0e6).round() as i64;
+        }
         let mut pen = OutlineToPath {
             path: LyonPath::builder(),
             linear,
@@ -2395,6 +2470,45 @@ impl Collector {
 
 /// Largest side libjpeg decodes in one go; anything bigger is scaled down.
 const JPEG_DECODE_MAX: u32 = 8192;
+
+/// Number of mip levels down to 1x1, capped at 12.
+fn mip_levels(width: u32, height: u32) -> u32 {
+    let mut levels = 1;
+    let mut size = width.max(height);
+    while size > 1 && levels < 12 {
+        size /= 2;
+        levels += 1;
+    }
+    levels
+}
+
+/// Box-averages a premultiplied image to half its size.
+fn halve(rgba: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
+    let next_width = (width / 2).max(1);
+    let next_height = (height / 2).max(1);
+    let mut out = Vec::with_capacity((next_width * next_height * 4) as usize);
+    for y in 0..next_height {
+        for x in 0..next_width {
+            let mut sum = [0u32; 4];
+            let mut count = 0u32;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let sx = (x * 2 + dx).min(width - 1);
+                    let sy = (y * 2 + dy).min(height - 1);
+                    let offset = ((sy * width + sx) * 4) as usize;
+                    for channel in 0..4 {
+                        sum[channel] += u32::from(rgba[offset + channel]);
+                    }
+                    count += 1;
+                }
+            }
+            for channel in &sum {
+                out.push((channel / count) as u8);
+            }
+        }
+    }
+    (out, next_width, next_height)
+}
 
 /// Halves a premultiplied image until both sides fit the device limit.
 fn shrink_to_fit(mut rgba: Vec<u8>, mut width: u32, mut height: u32, max: u32) -> (Vec<u8>, u32, u32) {
@@ -2831,11 +2945,43 @@ fn decode_jpx(image: &ImageData) -> Option<(Vec<u8>, u32, u32)> {
 }
 
 fn samples_to_rgba(image: &ImageData) -> Option<Vec<u8>> {
-    if image.bits_per_component != 8 {
+    let width = image.width as usize;
+    let height = image.height as usize;
+    let data = image.data.as_slice();
+    let bits = usize::from(image.bits_per_component);
+    if width == 0 || height == 0 || bits == 0 || bits > 16 {
         return None;
     }
-    // /Mask ranges are one min/max pair per colour component.
-    let keyed = |sample: &[u8]| -> bool {
+    let components = match image.color_space {
+        ImageColorSpace::Gray => 1,
+        ImageColorSpace::Rgb => 3,
+        ImageColorSpace::Cmyk => 4,
+        ImageColorSpace::Indexed => 1,
+    };
+    let pixels = width * height;
+    let needed_bits = pixels * components * bits;
+    if data.len() * 8 < needed_bits && bits != 8 {
+        // Bit-packed rows are padded to a byte boundary at the end only.
+    }
+    if data.len() * 8 < needed_bits {
+        return None;
+    }
+    let max = ((1u32 << bits) - 1) as f32;
+    let raw_sample = |index: usize| -> u32 {
+        let bit = index * bits;
+        if bits == 8 {
+            u32::from(data[bit / 8])
+        } else if bits == 16 {
+            u32::from(u16::from_be_bytes([data[bit / 8], data[bit / 8 + 1]]))
+        } else {
+            let byte = data[bit / 8];
+            let shift = 8 - bits - (bit % 8);
+            u32::from((byte >> shift) & ((1u32 << bits) - 1) as u8)
+        }
+    };
+    // /Mask ranges are one min/max pair per colour component, in sample
+    // space scaled to 0..=255 (the IR decodes them for the common 8-bit case).
+    let keyed = |sample: &[f32]| -> bool {
         let Some(ranges) = &image.mask_ranges else {
             return false;
         };
@@ -2843,51 +2989,53 @@ fn samples_to_rgba(image: &ImageData) -> Option<Vec<u8>> {
             return false;
         }
         sample.iter().enumerate().all(|(index, value)| {
-            let lo = ranges[index * 2];
-            let hi = ranges[index * 2 + 1];
-            i64::from(*value) >= lo && i64::from(*value) <= hi
+            let lo = ranges[index * 2] as f32;
+            let hi = ranges[index * 2 + 1] as f32;
+            let scaled = value * 255.0;
+            scaled >= lo && scaled <= hi
         })
     };
-    let width = image.width as usize;
-    let height = image.height as usize;
-    let data = image.data.as_slice();
-    let mut out = Vec::with_capacity(width * height * 4);
-    match image.color_space {
-        ImageColorSpace::Gray => {
-            if data.len() < width * height {
-                return None;
+    let mut out = Vec::with_capacity(pixels * 4);
+    let decode = |sample: u32, component: usize| -> f32 {
+        let unit = sample as f32 / max;
+        match image.decode.as_ref() {
+            Some(values) if values.len() >= (component + 1) * 2 => {
+                let lo = values[component * 2];
+                let hi = values[component * 2 + 1];
+                (lo + (hi - lo) * unit).clamp(0.0, 1.0)
             }
-            for sample in &data[..width * height] {
-                out.extend_from_slice(&[*sample, *sample, *sample, 255]);
-            }
+            _ => unit,
         }
-        ImageColorSpace::Rgb => {
-            if data.len() < width * height * 3 {
-                return None;
-            }
-            for chunk in data[..width * height * 3].chunks_exact(3) {
-                let alpha = if keyed(chunk) { 0 } else { 255 };
-                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], alpha]);
-            }
+    };
+    let palette = image.palette.as_ref();
+    let mut samples = [0.0f32; 4];
+    for pixel in 0..pixels {
+        for component in 0..components {
+            samples[component] = decode(raw_sample(pixel * components + component), component);
         }
-        ImageColorSpace::Cmyk => {
-            if data.len() < width * height * 4 {
-                return None;
+        let alpha = if keyed(&samples[..components]) { 0 } else { 255 };
+        let byte = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+        match image.color_space {
+            ImageColorSpace::Gray => {
+                let value = byte(samples[0]);
+                out.extend_from_slice(&[value, value, value, alpha]);
             }
-            for chunk in data[..width * height * 4].chunks_exact(4) {
-                let rgb = torcular_display::cmyk::to_rgb(chunk[0], chunk[1], chunk[2], chunk[3]);
-                out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            ImageColorSpace::Rgb => {
+                out.extend_from_slice(&[byte(samples[0]), byte(samples[1]), byte(samples[2]), alpha]);
             }
-        }
-        ImageColorSpace::Indexed => {
-            let palette = image.palette.as_ref()?;
-            if data.len() < width * height {
-                return None;
-            }
-            for index in &data[..width * height] {
-                let rgb = palette.get(usize::from(*index))?;
-                let alpha = if keyed(&[*index]) { 0 } else { 255 };
+            ImageColorSpace::Cmyk => {
+                let rgb = torcular_display::cmyk::to_rgb(
+                    byte(samples[0]),
+                    byte(samples[1]),
+                    byte(samples[2]),
+                    byte(samples[3]),
+                );
                 out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], alpha]);
+            }
+            ImageColorSpace::Indexed => {
+                let palette = palette?;
+                let entry = palette.get(usize::from(byte(samples[0])))?;
+                out.extend_from_slice(&[entry[0], entry[1], entry[2], alpha]);
             }
         }
     }

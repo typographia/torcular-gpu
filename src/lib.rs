@@ -50,9 +50,9 @@ pub struct GpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     solid: Vec<wgpu::RenderPipeline>,
-    solid_single: wgpu::RenderPipeline,
+    solid_single: Vec<wgpu::RenderPipeline>,
     textured: Vec<wgpu::RenderPipeline>,
-    textured_single: wgpu::RenderPipeline,
+    textured_single: Vec<wgpu::RenderPipeline>,
     masked: wgpu::RenderPipeline,
     masked_single: wgpu::RenderPipeline,
     blend: wgpu::RenderPipeline,
@@ -248,8 +248,24 @@ impl GpuRenderer {
                 SAMPLES,
             ));
         }
-        let solid_single =
-            create_solid_pipeline(&device, &shader, &solid_layout, BlendKind::Normal.state(), 1);
+        let mut solid_single = Vec::with_capacity(BlendKind::ALL.len());
+        let mut textured_single = Vec::with_capacity(BlendKind::ALL.len());
+        for kind in BlendKind::ALL {
+            solid_single.push(create_solid_pipeline(
+                &device,
+                &shader,
+                &solid_layout,
+                kind.state(),
+                1,
+            ));
+            textured_single.push(create_textured_pipeline(
+                &device,
+                &shader,
+                &textured_layout,
+                kind.state(),
+                1,
+            ));
+        }
         // Load passes (knockout compositing) cannot use a multisampled
         // attachment, so they draw with single-sample pipelines.
         let blend_params_layout =
@@ -319,13 +335,6 @@ impl GpuRenderer {
             multiview: None,
             cache: None,
         });
-        let textured_single = create_textured_pipeline(
-            &device,
-            &shader,
-            &textured_layout,
-            BlendKind::Normal.state(),
-            1,
-        );
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("torcular-gpu-linear"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -1300,7 +1309,7 @@ impl GpuRenderer {
                         self.queue
                             .write_buffer(&buffer, 0, bytemuck::cast_slice(vertices));
                         pass.set_pipeline(if loading {
-                            &self.solid_single
+                            &self.solid_single[blend.index()]
                         } else {
                             &self.solid[blend.index()]
                         });
@@ -1351,7 +1360,7 @@ impl GpuRenderer {
                         self.queue
                             .write_buffer(&buffer, 0, bytemuck::cast_slice(&vertices));
                         pass.set_pipeline(if loading {
-                            &self.textured_single
+                            &self.textured_single[blend.index()]
                         } else {
                             &self.textured[blend.index()]
                         });
@@ -2062,17 +2071,12 @@ impl Collector {
                     // Knockout groups composite each child over the group's
                     // initial backdrop; with an isolated buffer that means
                     // each child replaces the previous one where it covers.
-                    let children = if *knockout && *isolated {
+                    let children = if *knockout {
                         Some(ops.iter().map(|op| build(std::slice::from_ref(op))).collect())
                     } else {
                         None
                     };
-                    if *knockout && !*isolated {
-                        // The backdrop variant needs the page buffer at group
-                        // start; painting normally keeps the page stable until
-                        // that lands (the corpus sheet matches at corr 1.0).
-                        self.warn("knockout groups with a non-isolated backdrop are painted as plain groups");
-                    }
+                    let _ = isolated;
                     self.flush();
                     let scissor = self.scissor;
                     self.cmds.push(Cmd::Group {

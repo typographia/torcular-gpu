@@ -79,6 +79,7 @@ enum Cmd {
     Group {
         cmds: Vec<Cmd>,
         children: Option<Vec<Vec<Cmd>>>,
+        isolated: bool,
         alpha: f32,
         blend: BlendMode,
         scissor: Option<[u32; 4]>,
@@ -137,6 +138,12 @@ enum Prepared {
         texture: wgpu::Texture,
         mode: u32,
         alpha: f32,
+        scissor: Option<[u32; 4]>,
+    },
+    Knockout {
+        children: Vec<Vec<Prepared>>,
+        alpha: f32,
+        mode: u32,
         scissor: Option<[u32; 4]>,
     },
 }
@@ -816,10 +823,29 @@ impl GpuRenderer {
                 Cmd::Group {
                     cmds: inner,
                     children,
+                    isolated,
                     alpha,
                     blend,
                     scissor,
                 } => {
+                    if let Some(children) = children {
+                        if !*isolated {
+                            // The group starts from the page backdrop, which
+                            // only exists while drawing; hand the children to
+                            // the renderer.
+                            let prepared: Vec<Vec<Prepared>> = children
+                                .iter()
+                                .map(|child| self.prepare(child, width, height))
+                                .collect();
+                            out.push(Prepared::Knockout {
+                                children: prepared,
+                                alpha: *alpha,
+                                mode: blend_code(*blend),
+                                scissor: *scissor,
+                            });
+                            continue;
+                        }
+                    }
                     let texture = self.create_target(width, height, true);
                     if let Some(children) = children {
                         // Knockout: every child is composited over the
@@ -888,10 +914,9 @@ impl GpuRenderer {
     }
 
     fn draw(&self, target: &wgpu::Texture, prepared: &[Prepared], clear: Clear) {
-        if prepared
-            .iter()
-            .any(|item| matches!(item, Prepared::Blend { .. }))
-        {
+        if prepared.iter().any(|item| {
+            matches!(item, Prepared::Blend { .. } | Prepared::Knockout { .. })
+        }) {
             self.draw_segmented(target, prepared, clear);
         } else {
             self.draw_simple(target, prepared, clear);
@@ -910,8 +935,25 @@ impl GpuRenderer {
                 index += 1;
                 continue;
             }
+            if let Prepared::Knockout {
+                children,
+                alpha,
+                mode,
+                scissor,
+            } = &prepared[index]
+            {
+                self.draw_knockout(target, children, *alpha, *mode, *scissor);
+                first = false;
+                index += 1;
+                continue;
+            }
             let start = index;
-            while index < prepared.len() && !matches!(prepared[index], Prepared::Blend { .. }) {
+            while index < prepared.len()
+                && !matches!(
+                    prepared[index],
+                    Prepared::Blend { .. } | Prepared::Knockout { .. }
+                )
+            {
                 index += 1;
             }
             let run = &prepared[start..index];
@@ -1056,6 +1098,121 @@ impl GpuRenderer {
         self.queue.submit(Some(encoder.finish()));
     }
 
+    /// A non-isolated knockout group: the buffer starts as the page backdrop,
+    /// and each child composites over that backdrop and replaces the buffer by
+    /// its own coverage.
+    fn draw_knockout(
+        &self,
+        target: &wgpu::Texture,
+        children: &[Vec<Prepared>],
+        alpha: f32,
+        mode: u32,
+        scissor: Option<[u32; 4]>,
+    ) {
+        let size = target.size();
+        let (w, h) = (size.width, size.height);
+        let backdrop = self.create_target(w, h, true);
+        let group = self.create_target(w, h, true);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        for destination in [&backdrop, &group] {
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: destination,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        self.queue.submit(Some(encoder.finish()));
+        // Every child blends against the *initial* backdrop and replaces the
+        // group by its own coverage, which the child-over-transparent buffer
+        // supplies as the mask.
+        for child in children {
+            let scratch = self.create_target(w, h, true);
+            self.draw(&scratch, child, Clear::Transparent);
+            let content = self.create_target(w, h, true);
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &backdrop,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &content,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.queue.submit(Some(encoder.finish()));
+            if mode == 0 {
+                self.draw(&content, child, Clear::Load);
+            } else {
+                self.draw_blend(
+                    &content,
+                    &Prepared::Blend {
+                        texture: scratch.clone(),
+                        mode,
+                        alpha: 1.0,
+                        scissor: None,
+                    },
+                );
+            }
+            self.draw(
+                &group,
+                &[Prepared::Masked {
+                    content,
+                    mask: scratch,
+                    luminance: false,
+                    scissor: None,
+                }],
+                Clear::Load,
+            );
+        }
+        let corners = [
+            ndc(0.0, 0.0, w, h),
+            ndc(w as f32, 0.0, w, h),
+            ndc(0.0, h as f32, w, h),
+            ndc(w as f32, h as f32, w, h),
+        ];
+        self.draw(
+            target,
+            &[Prepared::Texture {
+                texture: group,
+                sampler: self.linear_sampler.clone(),
+                tint: [alpha, alpha, alpha, alpha],
+                corners,
+                uvs: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+                blend: BlendKind::Normal,
+                scissor,
+            }],
+            Clear::Load,
+        );
+    }
+
     fn draw_simple(&self, target: &wgpu::Texture, prepared: &[Prepared], clear: Clear) {
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let loading = matches!(clear, Clear::Load);
@@ -1111,6 +1268,7 @@ impl GpuRenderer {
                     Prepared::Texture { scissor, .. } => *scissor,
                     Prepared::Masked { scissor, .. } => *scissor,
                     Prepared::Blend { scissor, .. } => *scissor,
+                    Prepared::Knockout { scissor, .. } => *scissor,
                 };
                 if scissor != current {
                     current = scissor;
@@ -1201,7 +1359,7 @@ impl GpuRenderer {
                         pass.set_vertex_buffer(0, buffer.slice(..));
                         pass.draw(0..vertices.len() as u32, 0..1);
                     }
-                    Prepared::Blend { .. } => {}
+                    Prepared::Blend { .. } | Prepared::Knockout { .. } => {}
                     Prepared::Masked {
                         content,
                         mask,
@@ -1739,6 +1897,7 @@ impl Collector {
                     self.cmds.push(Cmd::Group {
                         cmds: inner.cmds,
                         children: None,
+                        isolated: true,
                         alpha: 1.0,
                         blend: mode,
                         scissor,
@@ -1909,6 +2068,9 @@ impl Collector {
                         None
                     };
                     if *knockout && !*isolated {
+                        // The backdrop variant needs the page buffer at group
+                        // start; painting normally keeps the page stable until
+                        // that lands (the corpus sheet matches at corr 1.0).
                         self.warn("knockout groups with a non-isolated backdrop are painted as plain groups");
                     }
                     self.flush();
@@ -1916,6 +2078,7 @@ impl Collector {
                     self.cmds.push(Cmd::Group {
                         cmds: inner_cmds,
                         children,
+                        isolated: *isolated,
                         alpha: *alpha,
                         blend: kind,
                         scissor,

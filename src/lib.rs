@@ -705,16 +705,15 @@ impl GpuRenderer {
                                     .push(((u32::from(pixel[2]) * alpha + 127) / 255) as u8);
                                 premultiplied.push(pixel[3]);
                             }
-                            let data = resample_area_phase(
+                            // pdfium stretches into the integer outer rect
+                            // with no phase: destination pixel d samples
+                            // [d*scale, (d+1)*scale) of the source.
+                            let data = resample_area(
                                 &premultiplied,
                                 tex_width,
                                 tex_height,
                                 dw,
                                 dh,
-                                f64::from(min_x - left),
-                                f64::from(min_y - top),
-                                (max_x - min_x).round().max(1.0) as u32,
-                                (max_y - min_y).round().max(1.0) as u32,
                             );
                             (self.upload_premultiplied(&data, dw, dh), left, top, dw, dh)
                         });

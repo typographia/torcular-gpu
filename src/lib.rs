@@ -2787,10 +2787,10 @@ impl Collector {
             origin,
             started: false,
         };
-        let Ok(font) = FontRef::from_index(face, face_index) else {
-            // skrifa cannot read every face pdfium embeds (Type 1 in
-            // particular); FreeType can, and the CPU rasteriser already uses
-            // it for exactly these glyphs.
+        // Glyph ops are pdfium's bitmap-glyph path (the interpreter only
+        // emits them when FreeType text is enabled), so rasterise the same
+        // FreeType bitmap the CPU uses.  skrifa outlines are the fallback.
+        {
             let t = self.transform;
             let em = [
                 f64::from(t.sx * linear[0] + t.kx * linear[1]),
@@ -2800,14 +2800,36 @@ impl Collector {
             ];
             let (px, py) = t.map(origin.x as f32 / 1.0e6, origin.y as f32 / 1.0e6);
             if let Some(bitmap) =
-                torcular_freetype::glyph_bitmap_mm(face, face_index, gid, em, hinted, false, mm)
+                torcular_freetype::glyph_bitmap_mm(face, face_index, gid, em, hinted, true, mm)
             {
                 if bitmap.width > 0 && bitmap.rows > 0 {
                     self.flush();
                     let scissor = self.scissor;
+                    // LCD bitmaps carry three subpixel columns; average them
+                    // the way the CPU rasteriser does.
+                    let (width, data) = if bitmap.lcd {
+                        let pixels = (bitmap.width / 3) as usize;
+                        let mut mask = Vec::with_capacity(pixels * bitmap.rows as usize);
+                        for row in 0..bitmap.rows as usize {
+                            let base = row * bitmap.pitch as usize;
+                            for col in 0..pixels {
+                                let o = base + col * 3;
+                                let coverage =
+                                    bitmap.data[o] / 3 + bitmap.data[o + 1] / 3 + bitmap.data[o + 2] / 3;
+                                mask.push(torcular_display::TEXT_GAMMA[coverage as usize]);
+                            }
+                        }
+                        (bitmap.width / 3, Arc::from(mask.as_slice()))
+                    } else {
+                        let mut mask = bitmap.data.clone();
+                        for value in &mut mask {
+                            *value = torcular_display::TEXT_GAMMA[usize::from(*value)];
+                        }
+                        (bitmap.width, Arc::from(mask.as_slice()))
+                    };
                     self.cmds.push(Cmd::GlyphBitmap {
-                        mask: Arc::from(bitmap.data.as_slice()),
-                        width: bitmap.width,
+                        mask: data,
+                        width,
                         height: bitmap.rows,
                         // FreeType's bitmap_top measures upward from the
                         // baseline, so it subtracts in device space; the CPU
@@ -2820,6 +2842,8 @@ impl Collector {
                     return;
                 }
             }
+        }
+        let Ok(font) = FontRef::from_index(face, face_index) else {
             self.warn("a glyph face could not be parsed");
             return;
         };
@@ -3793,7 +3817,12 @@ fn fs_masked(in: TextureOut) -> @location(0) vec4<f32> {
     let mask = textureSample(mask_texture, mask_sampler, in.uv);
     var value = mask.a;
     if (in.tint.a < 0.0) {
-        value = dot(mask.rgb, vec3<f32>(0.3, 0.59, 0.11));
+        // pdfium: FXRGB2GRAY(r, g, b) = (b*11 + g*59 + r*30) / 100, integer.
+        let rgb = mask.rgb * 255.0;
+        let r = u32(round(rgb.r));
+        let g = u32(round(rgb.g));
+        let b = u32(round(rgb.b));
+        value = f32((b * 11u + g * 59u + r * 30u) / 100u) / 255.0;
     }
     return content * value;
 }

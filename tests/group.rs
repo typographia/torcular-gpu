@@ -285,3 +285,53 @@ fn knockout_group_replaces_instead_of_accumulating() {
     );
     assert!((blue_only.0 as i32 - 127).abs() < 6 && blue_only.2 > 240, "blue half over white");
 }
+
+#[test]
+fn blend_group_multiplies_with_the_backdrop() {
+    let Some(gpu) = torcular_gpu::GpuRenderer::new() else {
+        eprintln!("no wgpu adapter available; skipping the blend-group test");
+        return;
+    };
+    let red_page = DrawOp::Path {
+        segments: rect_path(0.0, 0.0, 10.0, 10.0),
+        bbox: rect(0, 0, 10_000_000, 10_000_000),
+        fill: Some([1.0, 0.0, 0.0, 1.0]),
+        stroke: None,
+        width: 0.0,
+        stroke_style: None,
+        even_odd: false,
+        glyph: None,
+        rect_aa: true,
+        blend: BlendMode::Normal,
+    };
+    let blue_half = DrawOp::Path {
+        segments: rect_path(0.0, 0.0, 5.0, 10.0),
+        bbox: rect(0, 0, 5_000_000, 10_000_000),
+        fill: Some([0.0, 0.0, 1.0, 1.0]),
+        stroke: None,
+        width: 0.0,
+        stroke_style: None,
+        even_odd: false,
+        glyph: None,
+        rect_aa: true,
+        blend: BlendMode::Normal,
+    };
+    let group = DrawOp::Group {
+        alpha: 1.0,
+        blend: BlendMode::Multiply,
+        isolated: true,
+        knockout: false,
+        gray: false,
+        ops: vec![blue_half],
+    };
+    let frame = gpu.render(&DisplayList { ops: vec![red_page, group] }, 10, 10, Affine::IDENTITY);
+    let at = |x: usize, y: usize| {
+        let offset = (y * 10 + x) * 4;
+        (frame.rgba[offset], frame.rgba[offset + 1], frame.rgba[offset + 2])
+    };
+    let multiplied = at(2, 5);
+    let untouched = at(8, 5);
+    eprintln!("blend group: multiplied {multiplied:?} untouched {untouched:?}");
+    assert!(multiplied.0 < 8 && multiplied.1 < 8 && multiplied.2 < 8, "red x blue is black");
+    assert!(untouched.0 > 240 && untouched.1 < 8, "outside the group stays red");
+}

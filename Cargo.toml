@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 torcular-display = { path = "../torcular-display" }
 torcular-layout = { path = "../torcular-layout" }
+torcular-freetype = { path = "../torcular-freetype" }
 wgpu = "24"
 pollster = "0.4"
 lyon = "1.0"

@@ -86,6 +86,15 @@ enum Cmd {
         blend: BlendMode,
         scissor: Option<[u32; 4]>,
     },
+    GlyphBitmap {
+        mask: Arc<[u8]>,
+        width: u32,
+        height: u32,
+        device: [f32; 2],
+        tint: [f32; 4],
+        blend: BlendKind,
+        scissor: Option<[u32; 4]>,
+    },
     TilingPattern {
         pattern: Arc<torcular_display::TilingPatternData>,
         bbox: Rect,
@@ -786,6 +795,41 @@ impl GpuRenderer {
                         tint: *tint,
                         corners,
                         uvs: *uvs,
+                        blend: *blend,
+                        scissor: *scissor,
+                    });
+                }
+                Cmd::GlyphBitmap {
+                    mask,
+                    width: gw,
+                    height: gh,
+                    device,
+                    tint,
+                    blend,
+                    scissor,
+                } => {
+                    let pixels = *gw as usize * *gh as usize;
+                    let mut white = Vec::with_capacity(pixels * 4);
+                    for value in mask.iter().take(pixels) {
+                        white.extend_from_slice(&[255, 255, 255, *value]);
+                    }
+                    if white.len() < pixels * 4 {
+                        continue;
+                    }
+                    let texture = self.upload_image(&white, *gw, *gh);
+                    let (x0, y0) = (device[0], device[1]);
+                    let (x1, y1) = (x0 + *gw as f32, y0 + *gh as f32);
+                    out.push(Prepared::Texture {
+                        texture,
+                        sampler: self.nearest_sampler.clone(),
+                        tint: *tint,
+                        corners: [
+                            ndc(x0, y0, width, height),
+                            ndc(x1, y0, width, height),
+                            ndc(x0, y1, width, height),
+                            ndc(x1, y1, width, height),
+                        ],
+                        uvs: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
                         blend: *blend,
                         scissor: *scissor,
                     });
@@ -2280,12 +2324,25 @@ impl Collector {
                     face,
                     face_index,
                     gid,
+                    hinted,
+                    mm_weight,
+                    mm_width,
                     linear,
                     origin,
                     fill,
                     ..
                 } => {
-                    self.glyph(face.as_slice(), *face_index, *gid, *linear, *origin, *fill);
+                    let mm = (*mm_weight > 0).then_some((*mm_weight, *mm_width));
+                    self.glyph(
+                        face.as_slice(),
+                        *face_index,
+                        *gid,
+                        *hinted,
+                        mm,
+                        *linear,
+                        *origin,
+                        *fill,
+                    );
                 }
                 DrawOp::GlyphRun { .. } => self.warn("GlyphRun ops are not rasterised"),
                 DrawOp::Image {
@@ -2705,6 +2762,8 @@ impl Collector {
         face: &[u8],
         face_index: u32,
         gid: u32,
+        hinted: bool,
+        mm: Option<(i32, f64)>,
         linear: [f32; 4],
         mut origin: torcular_layout::Point,
         colour: [f32; 4],
@@ -2729,6 +2788,38 @@ impl Collector {
             started: false,
         };
         let Ok(font) = FontRef::from_index(face, face_index) else {
+            // skrifa cannot read every face pdfium embeds (Type 1 in
+            // particular); FreeType can, and the CPU rasteriser already uses
+            // it for exactly these glyphs.
+            let t = self.transform;
+            let em = [
+                f64::from(t.sx * linear[0] + t.kx * linear[1]),
+                f64::from(t.ky * linear[0] + t.sy * linear[1]),
+                f64::from(-(t.sx * linear[2] + t.kx * linear[3])),
+                f64::from(-(t.ky * linear[2] + t.sy * linear[3])),
+            ];
+            let (px, py) = t.map(origin.x as f32 / 1.0e6, origin.y as f32 / 1.0e6);
+            if let Some(bitmap) =
+                torcular_freetype::glyph_bitmap_mm(face, face_index, gid, em, hinted, false, mm)
+            {
+                if bitmap.width > 0 && bitmap.rows > 0 {
+                    self.flush();
+                    let scissor = self.scissor;
+                    self.cmds.push(Cmd::GlyphBitmap {
+                        mask: Arc::from(bitmap.data.as_slice()),
+                        width: bitmap.width,
+                        height: bitmap.rows,
+                        // FreeType's bitmap_top measures upward from the
+                        // baseline, so it subtracts in device space; the CPU
+                        // rounds the origin instead of flooring it.
+                        device: [px.floor() + bitmap.left as f32, py.round() - bitmap.top as f32],
+                        tint: premultiply(colour),
+                        blend: self.current_blend,
+                        scissor,
+                    });
+                    return;
+                }
+            }
             self.warn("a glyph face could not be parsed");
             return;
         };

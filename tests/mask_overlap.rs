@@ -116,6 +116,7 @@ fn two_overlapping_stencils_composite_like_the_cpu() {
         ops: vec![
             red_page(20.0, 20.0),
             mask_op(&source, 2.0, 2.0, [0.0, 0.0, 1.0, 1.0]),
+            // A single mask by itself, to read the tint back.
             mask_op(&source, 8.0, 8.0, [0.0, 1.0, 0.0, 1.0]),
         ],
     };
@@ -148,6 +149,11 @@ fn two_overlapping_stencils_composite_like_the_cpu() {
     let i = (y * w + x) * 3;
     let g = (y * w + x) * 4;
     eprintln!("worst {worst} at {worst_at:?}: cpu {:?} gpu {:?}", &cpu[i..i + 3], &frame.rgba[g..g + 3]);
+    // Sample the single blue tile away from the other mask.
+    let sample = (4usize, 16usize);
+    let si = (sample.1 * w + sample.0) * 3;
+    let sg = (sample.1 * w + sample.0) * 4;
+    eprintln!("single blue at {sample:?}: cpu {:?} gpu {:?}", &cpu[si..si + 3], &frame.rgba[sg..sg + 3]);
     for y in 0..h {
         let mut line = String::new();
         let mut gline = String::new();

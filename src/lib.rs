@@ -2500,6 +2500,7 @@ fn decode_rgba(image: &ImageData) -> Option<(Vec<u8>, u32, u32)> {
     }
     let (mut rgba, width, height) = match &image.filter {
         ImageFilter::Dct => decode_jpeg(image)?,
+        ImageFilter::Jpx => decode_jpx(image)?,
         ImageFilter::Raw => (samples_to_rgba(image)?, image.width, image.height),
         _ => return None,
     };
@@ -2607,6 +2608,59 @@ fn decode_jpeg(image: &ImageData) -> Option<(Vec<u8>, u32, u32)> {
         _ => return None,
     }
     Some((rgba, width as u32, height as u32))
+}
+
+fn decode_jpx(image: &ImageData) -> Option<(Vec<u8>, u32, u32)> {
+    let settings = hayro_jpeg2000::DecodeSettings::default();
+    let jpx = hayro_jpeg2000::Image::new(image.data.as_slice(), &settings).ok()?;
+    let has_alpha = jpx.has_alpha();
+    let (width, height) = (jpx.width(), jpx.height());
+    let mut context = hayro_jpeg2000::DecoderContext::default();
+    let decoded = jpx.decode(&mut context).ok()?;
+    let channels = decoded.components().len();
+    let samples = decoded.data_u8();
+    if width == 0 || height == 0 || samples.len() < width as usize * height as usize * channels {
+        return None;
+    }
+    let colour_channels = channels - usize::from(has_alpha);
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    if has_alpha {
+        let pixels = width as usize * height as usize;
+        for index in 0..pixels {
+            let base = index * channels;
+            let alpha = samples[base + colour_channels];
+            let (r, g, b) = match colour_channels {
+                1 => {
+                    let v = samples[base];
+                    (v, v, v)
+                }
+                3 => (samples[base], samples[base + 1], samples[base + 2]),
+                _ => return None,
+            };
+            rgba.extend_from_slice(&[r, g, b, alpha]);
+        }
+        return Some((rgba, width, height));
+    }
+    match channels {
+        1 => {
+            for sample in &samples[..width as usize * height as usize] {
+                rgba.extend_from_slice(&[*sample, *sample, *sample, 255]);
+            }
+        }
+        3 => {
+            for chunk in samples[..width as usize * height as usize * 3].chunks_exact(3) {
+                rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+        }
+        4 => {
+            for chunk in samples[..width as usize * height as usize * 4].chunks_exact(4) {
+                let rgb = torcular_display::cmyk::to_rgb(chunk[0], chunk[1], chunk[2], chunk[3]);
+                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+        }
+        _ => return None,
+    }
+    Some((rgba, width, height))
 }
 
 fn samples_to_rgba(image: &ImageData) -> Option<Vec<u8>> {

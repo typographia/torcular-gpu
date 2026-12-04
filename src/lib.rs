@@ -65,12 +65,19 @@ enum Cmd {
         image: Arc<ImageData>,
         corners: [[f32; 2]; 4],
         uvs: [[f32; 2]; 4],
-        alpha: f32,
+        tint: [f32; 4],
         scissor: Option<[u32; 4]>,
     },
     Group {
         cmds: Vec<Cmd>,
         alpha: f32,
+        scissor: Option<[u32; 4]>,
+    },
+    StencilMask {
+        mask: Arc<ImageData>,
+        corners: [[f32; 2]; 4],
+        alpha: f32,
+        ops: Vec<Cmd>,
         scissor: Option<[u32; 4]>,
     },
     SoftMask {
@@ -88,7 +95,7 @@ enum Prepared {
     Texture {
         texture: wgpu::Texture,
         sampler: wgpu::Sampler,
-        alpha: f32,
+        tint: [f32; 4],
         corners: [[f32; 2]; 4],
         uvs: [[f32; 2]; 4],
         scissor: Option<[u32; 4]>,
@@ -454,7 +461,7 @@ impl GpuRenderer {
                     image,
                     corners,
                     uvs,
-                    alpha,
+                    tint,
                     scissor,
                 } => {
                     let Some((rgba, tex_width, tex_height)) = decode_rgba(image) else {
@@ -469,9 +476,52 @@ impl GpuRenderer {
                     out.push(Prepared::Texture {
                         texture,
                         sampler,
-                        alpha: *alpha,
+                        tint: *tint,
                         corners: *corners,
                         uvs: *uvs,
+                        scissor: *scissor,
+                    });
+                }
+                Cmd::StencilMask {
+                    mask,
+                    corners,
+                    alpha,
+                    ops,
+                    scissor,
+                } => {
+                    let Some(alpha_plane) = mask_alpha(mask, mask.width, mask.height, true) else {
+                        continue;
+                    };
+                    let mut white = Vec::with_capacity(alpha_plane.len() * 4);
+                    for value in &alpha_plane {
+                        white.extend_from_slice(&[255, 255, 255, *value]);
+                    }
+                    let texture = self.upload_image(&white, mask.width, mask.height);
+                    let page = self.create_target(width, height, true);
+                    let sampler = if mask.interpolate {
+                        self.linear_sampler.clone()
+                    } else {
+                        self.nearest_sampler.clone()
+                    };
+                    self.draw(
+                        &page,
+                        &[Prepared::Texture {
+                            texture,
+                            sampler,
+                            tint: [*alpha, *alpha, *alpha, *alpha],
+                            corners: *corners,
+                            uvs: [[0.0, 1.0], [1.0, 1.0], [0.0, 0.0], [1.0, 0.0]],
+                            scissor: None,
+                        }],
+                        Clear::Transparent,
+                    );
+                    let content_prepared = self.prepare(ops, width, height);
+                    let content_texture = self.create_target(width, height, true);
+                    self.draw(&content_texture, &content_prepared, Clear::Transparent);
+                    out.push(Prepared::Masked {
+                        content: content_texture,
+                        mask: page,
+                        luminance: false,
                         scissor: *scissor,
                     });
                 }
@@ -522,7 +572,7 @@ impl GpuRenderer {
                     out.push(Prepared::Texture {
                         texture,
                         sampler: self.linear_sampler.clone(),
-                        alpha: *alpha,
+                        tint: [*alpha, *alpha, *alpha, *alpha],
                         corners: [
                             ndc(0.0, 0.0, width, height),
                             ndc(w, 0.0, width, height),
@@ -621,7 +671,7 @@ impl GpuRenderer {
                     Prepared::Texture {
                         texture,
                         sampler,
-                        alpha,
+                        tint,
                         corners,
                         uvs,
                         scissor: _,
@@ -643,7 +693,7 @@ impl GpuRenderer {
                             ],
                         });
                         let order = [0usize, 1, 2, 2, 1, 3];
-                        let tint = [1.0, 1.0, 1.0, *alpha];
+                        let tint = *tint;
                         let vertices: Vec<TextureVertex> = order
                             .iter()
                             .map(|index| TextureVertex {
@@ -903,14 +953,13 @@ impl Collector {
                     matrix,
                     alpha,
                     blend,
+                    tint,
                     ..
                 } => {
                     if *blend != BlendMode::Normal {
                         self.warn("only the Normal blend mode is rasterised");
                     }
-                    if image.image_mask || image.mask_image.is_some() {
-                        self.warn("stencil image masks are not applied by the GPU backend");
-                    }
+
 
                     self.flush();
                     let scissor = self.scissor;
@@ -932,7 +981,11 @@ impl Collector {
                             corner(1.0, 1.0),
                         ],
                         uvs: [[0.0, 1.0], [1.0, 1.0], [0.0, 0.0], [1.0, 0.0]],
-                        alpha: *alpha,
+                        tint: if image.image_mask {
+                            premultiply(tint.unwrap_or([0.0, 0.0, 0.0, 1.0]))
+                        } else {
+                            [*alpha, *alpha, *alpha, *alpha]
+                        },
                         scissor,
                     });
                 }
@@ -1032,9 +1085,53 @@ impl Collector {
                         scissor,
                     });
                 }
-                DrawOp::StencilMask { ops, .. } => {
-                    self.warn("stencil masks are approximated by painting the content");
-                    self.emit(ops);
+                DrawOp::StencilMask {
+                    mask,
+                    matrix,
+                    alpha,
+                    blend,
+                    ops,
+                    ..
+                } => {
+                    if *blend != BlendMode::Normal {
+                        self.warn("stencil-mask blend modes other than Normal are painted as Normal");
+                    }
+                    let mut content = Collector {
+                        width: self.width,
+                        height: self.height,
+                        transform: self.transform,
+                        warnings: Vec::new(),
+                        cmds: Vec::new(),
+                        pending: Vec::new(),
+                        pending_scissor: None,
+                        scissor: None,
+                    };
+                    content.emit(ops);
+                    content.flush();
+                    for warning in content.warnings.drain(..) {
+                        self.warn(&warning);
+                    }
+                    self.flush();
+                    let scissor = self.scissor;
+                    let m = *matrix;
+                    let corner = |u: f32, v: f32| {
+                        let x = m[0] * u + m[2] * v + m[4];
+                        let y = m[1] * u + m[3] * v + m[5];
+                        let (dx, dy) = self.transform.map(x, y);
+                        ndc(dx, dy, self.width, self.height)
+                    };
+                    self.cmds.push(Cmd::StencilMask {
+                        mask: Arc::clone(mask),
+                        corners: [
+                            corner(0.0, 0.0),
+                            corner(1.0, 0.0),
+                            corner(0.0, 1.0),
+                            corner(1.0, 1.0),
+                        ],
+                        alpha: *alpha,
+                        ops: content.cmds,
+                        scissor,
+                    });
                 }
                 DrawOp::Clip {
                     bbox,
@@ -1149,15 +1246,19 @@ impl Collector {
                     StrokeJoin::Bevel => lyon::tessellation::LineJoin::Bevel,
                 })
                 .with_miter_limit(style.miter_limit);
-            if !style.dash.is_empty() {
-                self.warn("dashed strokes are drawn solid");
-            }
         }
+        let dashed;
+        let path: &LyonPath = if let Some(style) = style.filter(|style| !style.dash.is_empty()) {
+            dashed = dashed_path(segments, &style.dash, style.dash_offset);
+            &dashed
+        } else {
+            &path
+        };
         let mut tessellator = StrokeTessellator::new();
         let mut geometry: VertexBuffers<lyon::math::Point, u32> = VertexBuffers::new();
         if tessellator
             .tessellate_path(
-                &path,
+                path,
                 &options,
                 &mut BuffersBuilder::new(&mut geometry, |vertex: StrokeVertex| vertex.position()),
             )
@@ -1293,13 +1394,30 @@ fn premultiply(colour: [f32; 4]) -> [f32; 4] {
 }
 
 fn decode_rgba(image: &ImageData) -> Option<(Vec<u8>, u32, u32)> {
+    if image.image_mask {
+        let alpha = mask_alpha(image, image.width, image.height, true)?;
+        let mut rgba = Vec::with_capacity(alpha.len() * 4);
+        for value in alpha {
+            // Premultiplied white: the tint supplies the paint colour.
+            rgba.extend_from_slice(&[value, value, value, value]);
+        }
+        return Some((rgba, image.width, image.height));
+    }
     let (mut rgba, width, height) = match &image.filter {
         ImageFilter::Dct => decode_jpeg(image)?,
         ImageFilter::Raw => (samples_to_rgba(image)?, image.width, image.height),
         _ => return None,
     };
     if let Some(smask) = &image.smask {
-        let alpha = mask_alpha(smask, width, height)?;
+        let alpha = mask_alpha(smask, width, height, false)?;
+        for (index, pixel) in rgba.chunks_exact_mut(4).enumerate() {
+            let value = alpha[index];
+            pixel[3] = ((u32::from(pixel[3]) * u32::from(value) + 127) / 255) as u8;
+        }
+    }
+    if let Some(stencil) = &image.mask_image {
+        // The /Mask stencil paints where its sample is 0.
+        let alpha = mask_alpha(stencil, width, height, true)?;
         for (index, pixel) in rgba.chunks_exact_mut(4).enumerate() {
             let value = alpha[index];
             pixel[3] = ((u32::from(pixel[3]) * u32::from(value) + 127) / 255) as u8;
@@ -1310,7 +1428,7 @@ fn decode_rgba(image: &ImageData) -> Option<(Vec<u8>, u32, u32)> {
 
 /// Samples an /SMask as an 8-bit alpha plane, nearest-scaled to the base
 /// image's pixel grid the way pdfium repeats the mask over the device rect.
-fn mask_alpha(mask: &ImageData, width: u32, height: u32) -> Option<Vec<u8>> {
+fn mask_alpha(mask: &ImageData, width: u32, height: u32, invert: bool) -> Option<Vec<u8>> {
     if !matches!(mask.filter, ImageFilter::Raw) {
         return None;
     }
@@ -1319,16 +1437,25 @@ fn mask_alpha(mask: &ImageData, width: u32, height: u32) -> Option<Vec<u8>> {
     if mw == 0 || mh == 0 || mask.data.is_empty() {
         return None;
     }
+    let max = if mask.bits_per_component == 1 { 1.0 } else { 255.0 };
     let sample = |x: usize, y: usize| -> u8 {
-        match mask.bits_per_component {
-            8 => mask.data.get(y * mw + x).copied().unwrap_or(0),
+        let raw = match mask.bits_per_component {
+            8 => f32::from(mask.data.get(y * mw + x).copied().unwrap_or(0)),
             1 => {
                 let bit = y * mw + x;
                 let byte = mask.data.get(bit / 8).copied().unwrap_or(0);
-                if byte & (0x80 >> (bit % 8)) != 0 { 255 } else { 0 }
+                if byte & (0x80 >> (bit % 8)) != 0 { 1.0 } else { 0.0 }
             }
-            _ => 0,
-        }
+            _ => 0.0,
+        };
+        let unit = raw / max;
+        // /Decode maps the raw sample before the stencil inversion.
+        let fraction = match mask.decode.as_ref() {
+            Some(decode) if decode.len() >= 2 => decode[0] + (decode[1] - decode[0]) * unit,
+            _ => unit,
+        };
+        let value = if invert { 1.0 - fraction } else { fraction };
+        (value.clamp(0.0, 1.0) * 255.0).round() as u8
     };
     let mut alpha = Vec::with_capacity(width as usize * height as usize);
     for y in 0..height as usize {
@@ -1448,15 +1575,144 @@ fn samples_to_rgba(image: &ImageData) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Flattens the path and walks it with a PDF dash pattern, emitting the "on"
+/// intervals as separate subpaths for the stroke tessellator.
+fn dashed_path(segments: &[PathSegment], dash: &[f32], offset: f32) -> LyonPath {
+    let mut pattern: Vec<f32> = dash.iter().map(|length| length.max(0.0)).collect();
+    if pattern.len() % 2 == 1 {
+        let copy = pattern.clone();
+        pattern.extend(copy);
+    }
+    let total: f32 = pattern.iter().sum();
+    if total <= f32::EPSILON {
+        return lyon_path(segments).unwrap_or_else(|| LyonPath::builder().build());
+    }
+    // Start mid-pattern for a positive dash offset.
+    let mut phase = offset.rem_euclid(total);
+    let mut index = 0usize;
+    while phase >= pattern[index] {
+        phase -= pattern[index];
+        index = (index + 1) % pattern.len();
+    }
+    let mut remaining = pattern[index] - phase;
+    let mut on = index % 2 == 0;
+    let mut builder = LyonPath::builder();
+    let mut pen = None;
+    let mut open = false;
+    let mut start = None;
+    let mut walk = |points: &[(f32, f32)], builder: &mut lyon::path::path::Builder| {
+        for window in points.windows(2) {
+            let (mut x0, mut y0) = window[0];
+            let (x1, y1) = window[1];
+            let mut left = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
+            while left > f32::EPSILON {
+                let take = left.min(remaining.max(0.0));
+                let t = if left > f32::EPSILON { take / left } else { 0.0 };
+                let x2 = x0 + (x1 - x0) * t;
+                let y2 = y0 + (y1 - y0) * t;
+                if on && take > 0.0 {
+                    if pen.is_none() {
+                        builder.begin(lyon_point(x0, y0));
+                        open = true;
+                    }
+                    builder.line_to(lyon_point(x2, y2));
+                    pen = Some((x2, y2));
+                }
+                x0 = x2;
+                y0 = y2;
+                left -= take;
+                remaining -= take;
+                if remaining <= f32::EPSILON {
+                    if open {
+                        builder.end(false);
+                        open = false;
+                    }
+                    pen = None;
+                    index = (index + 1) % pattern.len();
+                    remaining = pattern[index];
+                    on = index % 2 == 0;
+                    if remaining <= f32::EPSILON {
+                        continue;
+                    }
+                }
+            }
+            if on && pen.is_none() {
+                builder.begin(lyon_point(x0, y0));
+                open = true;
+                pen = Some((x0, y0));
+            }
+        }
+    };
+    let mut current: Vec<(f32, f32)> = Vec::new();
+    let mut flush = |current: &mut Vec<(f32, f32)>, builder: &mut lyon::path::path::Builder| {
+        if current.len() >= 2 {
+            walk(current, builder);
+        }
+        current.clear();
+    };
+    for segment in segments {
+        match segment {
+            PathSegment::MoveTo(p) => {
+                flush(&mut current, &mut builder);
+                start = Some((p.x as f32 / 1.0e6, p.y as f32 / 1.0e6));
+                current.push((p.x as f32 / 1.0e6, p.y as f32 / 1.0e6));
+            }
+            PathSegment::LineTo(p) => {
+                current.push((p.x as f32 / 1.0e6, p.y as f32 / 1.0e6));
+            }
+            PathSegment::CubicTo {
+                control1,
+                control2,
+                to,
+            } => {
+                let p0 = *current.last().unwrap_or(&(0.0, 0.0));
+                let c1 = (control1.x as f32 / 1.0e6, control1.y as f32 / 1.0e6);
+                let c2 = (control2.x as f32 / 1.0e6, control2.y as f32 / 1.0e6);
+                let p3 = (to.x as f32 / 1.0e6, to.y as f32 / 1.0e6);
+                for step in 1..=24 {
+                    let t = step as f32 / 24.0;
+                    let mt = 1.0 - t;
+                    let x = mt * mt * mt * p0.0
+                        + 3.0 * mt * mt * t * c1.0
+                        + 3.0 * mt * t * t * c2.0
+                        + t * t * t * p3.0;
+                    let y = mt * mt * mt * p0.1
+                        + 3.0 * mt * mt * t * c1.1
+                        + 3.0 * mt * t * t * c2.1
+                        + t * t * t * p3.1;
+                    current.push((x, y));
+                }
+            }
+            PathSegment::Close => {
+                if let Some(first) = start {
+                    current.push(first);
+                    flush(&mut current, &mut builder);
+                    start = None;
+                }
+            }
+        }
+    }
+    flush(&mut current, &mut builder);
+    if open {
+        builder.end(false);
+    }
+    builder.build()
+}
+
 fn lyon_path(segments: &[PathSegment]) -> Option<LyonPath> {
     if segments.is_empty() {
         return None;
     }
     let mut builder = LyonPath::builder();
+    let mut open = false;
     for segment in segments {
         match segment {
             PathSegment::MoveTo(p) => {
+                if open {
+                    builder.end(false);
+                }
                 builder.begin(lyon_point(p.x as f32 / 1.0e6, p.y as f32 / 1.0e6));
+                open = true;
             }
             PathSegment::LineTo(p) => {
                 builder.line_to(lyon_point(p.x as f32 / 1.0e6, p.y as f32 / 1.0e6));
@@ -1472,8 +1728,14 @@ fn lyon_path(segments: &[PathSegment]) -> Option<LyonPath> {
                     lyon_point(to.x as f32 / 1.0e6, to.y as f32 / 1.0e6),
                 );
             }
-            PathSegment::Close => builder.close(),
+            PathSegment::Close => {
+                builder.close();
+                open = false;
+            }
         }
+    }
+    if open {
+        builder.end(false);
     }
     Some(builder.build())
 }

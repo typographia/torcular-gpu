@@ -184,3 +184,44 @@ fn black_square_expanded() -> DrawOp {
         blend: BlendMode::Normal,
     }
 }
+
+#[test]
+fn dashed_stroke_leaves_gaps() {
+    let Some(gpu) = torcular_gpu::GpuRenderer::new() else {
+        eprintln!("no wgpu adapter available; skipping the dash test");
+        return;
+    };
+    use torcular_display::{PathSegment, StrokeCap, StrokeJoin, StrokeStyle};
+    let p = |x: f32, y: f32| Point {
+        x: (x * 1.0e6) as i64,
+        y: (y * 1.0e6) as i64,
+    };
+    let dash = DrawOp::Path {
+        segments: vec![PathSegment::MoveTo(p(0.0, 5.5)), PathSegment::LineTo(p(10.0, 5.5))],
+        bbox: rect(0, 5_000_000, 10_000_000, 6_000_000),
+        fill: None,
+        stroke: Some([0.0, 0.0, 0.0, 1.0]),
+        width: 1.0,
+        stroke_style: Some(std::sync::Arc::new(StrokeStyle {
+            cap: StrokeCap::Butt,
+            join: StrokeJoin::Miter,
+            miter_limit: 10.0,
+            dash: vec![2.0, 2.0],
+            dash_offset: 0.0,
+            residual: None,
+        })),
+        even_odd: false,
+        glyph: None,
+        rect_aa: false,
+        blend: BlendMode::Normal,
+    };
+    let frame = gpu.render(&DisplayList { ops: vec![dash] }, 10, 10, Affine::IDENTITY);
+    let ink_columns = (0..10)
+        .filter(|x| frame.rgba[(5 * 10 + x) * 4] < 128)
+        .count();
+    eprintln!("dash: {ink_columns}/10 columns inked");
+    assert!(
+        (3..=7).contains(&ink_columns),
+        "a 2-on/2-off dash should ink about half the line, got {ink_columns}"
+    );
+}

@@ -225,3 +225,63 @@ fn dashed_stroke_leaves_gaps() {
         "a 2-on/2-off dash should ink about half the line, got {ink_columns}"
     );
 }
+
+#[test]
+fn knockout_group_replaces_instead_of_accumulating() {
+    let Some(gpu) = torcular_gpu::GpuRenderer::new() else {
+        eprintln!("no wgpu adapter available; skipping the knockout test");
+        return;
+    };
+    use torcular_display::{PathSegment, StrokeCap, StrokeJoin, StrokeStyle};
+    let _ = (StrokeCap::Butt, StrokeJoin::Miter, StrokeStyle::default(), std::marker::PhantomData::<PathSegment>);
+    let red = DrawOp::Path {
+        segments: rect_path(0.0, 0.0, 6.0, 10.0),
+        bbox: rect(0, 0, 6_000_000, 10_000_000),
+        fill: Some([1.0, 0.0, 0.0, 0.5]),
+        stroke: None,
+        width: 0.0,
+        stroke_style: None,
+        even_odd: false,
+        glyph: None,
+        rect_aa: true,
+        blend: BlendMode::Normal,
+    };
+    let blue = DrawOp::Path {
+        segments: rect_path(4.0, 0.0, 10.0, 10.0),
+        bbox: rect(4_000_000, 0, 10_000_000, 10_000_000),
+        fill: Some([0.0, 0.0, 1.0, 0.5]),
+        stroke: None,
+        width: 0.0,
+        stroke_style: None,
+        even_odd: false,
+        glyph: None,
+        rect_aa: true,
+        blend: BlendMode::Normal,
+    };
+    let group = DrawOp::Group {
+        alpha: 1.0,
+        blend: BlendMode::Normal,
+        isolated: true,
+        knockout: true,
+        gray: false,
+        ops: vec![red, blue],
+    };
+    let frame = gpu.render(&DisplayList { ops: vec![group] }, 10, 10, Affine::IDENTITY);
+    let at = |x: usize, y: usize| {
+        let offset = (y * 10 + x) * 4;
+        (frame.rgba[offset], frame.rgba[offset + 1], frame.rgba[offset + 2])
+    };
+    let red_only = at(2, 5);
+    let overlap = at(5, 5);
+    let blue_only = at(9, 5);
+    eprintln!("knockout: red {red_only:?} overlap {overlap:?} blue {blue_only:?}");
+    // Each child composites over the group's initial backdrop and replaces the
+    // previous one by its coverage, so the 50% blue lands on the group buffer
+    // (not on the red sibling's accumulated colour).
+    assert!((red_only.0 as i32 - 255).abs() < 6 && (red_only.1 as i32 - 127).abs() < 8, "red half over white");
+    assert!(
+        (overlap.0 as i32 - 127).abs() < 8 && (overlap.1 as i32 - 64).abs() < 8 && (overlap.2 as i32 - 191).abs() < 8,
+        "knockout overlap is blue over the initial backdrop"
+    );
+    assert!((blue_only.0 as i32 - 127).abs() < 6 && blue_only.2 > 240, "blue half over white");
+}

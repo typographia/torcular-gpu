@@ -49,8 +49,9 @@ pub struct GpuFrame {
 pub struct GpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    solid: wgpu::RenderPipeline,
-    textured: wgpu::RenderPipeline,
+    solid: Vec<wgpu::RenderPipeline>,
+    textured: Vec<wgpu::RenderPipeline>,
+    textured_single: wgpu::RenderPipeline,
     masked: wgpu::RenderPipeline,
     linear_sampler: wgpu::Sampler,
     nearest_sampler: wgpu::Sampler,
@@ -60,17 +61,20 @@ pub struct GpuRenderer {
 
 /// Device-independent draw commands collected from a DisplayList.
 enum Cmd {
-    Solid(Vec<SolidVertex>, Option<[u32; 4]>),
+    Solid(Vec<SolidVertex>, Option<[u32; 4]>, BlendKind),
     Image {
         image: Arc<ImageData>,
         corners: [[f32; 2]; 4],
         uvs: [[f32; 2]; 4],
         tint: [f32; 4],
+        blend: BlendKind,
         scissor: Option<[u32; 4]>,
     },
     Group {
         cmds: Vec<Cmd>,
+        children: Option<Vec<Vec<Cmd>>>,
         alpha: f32,
+        blend: BlendKind,
         scissor: Option<[u32; 4]>,
     },
     Shading {
@@ -99,13 +103,14 @@ enum Cmd {
 
 /// Commands with images uploaded and groups rendered offscreen.
 enum Prepared {
-    Solid(Vec<SolidVertex>, Option<[u32; 4]>),
+    Solid(Vec<SolidVertex>, Option<[u32; 4]>, BlendKind),
     Texture {
         texture: wgpu::Texture,
         sampler: wgpu::Sampler,
         tint: [f32; 4],
         corners: [[f32; 2]; 4],
         uvs: [[f32; 2]; 4],
+        blend: BlendKind,
         scissor: Option<[u32; 4]>,
     },
     Masked {
@@ -121,6 +126,7 @@ enum Prepared {
 enum Clear {
     Paper,
     Transparent,
+    Load,
     Colour([f64; 4]),
 }
 
@@ -132,6 +138,8 @@ struct Collector {
     cmds: Vec<Cmd>,
     pending: Vec<SolidVertex>,
     pending_scissor: Option<[u32; 4]>,
+    pending_blend: BlendKind,
+    current_blend: BlendKind,
     scissor: Option<[u32; 4]>,
 }
 
@@ -195,104 +203,32 @@ impl GpuRenderer {
             bind_group_layouts: &[&texture_layout, &texture_layout],
             push_constant_ranges: &[],
         });
-        let blend = premultiplied_blend();
-        let solid = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("torcular-gpu-solid"),
-            layout: Some(&solid_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_solid"),
-                compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<SolidVertex>() as wgpu::BufferAddress,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
-                            offset: 0,
-                            shader_location: 0,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x4,
-                            offset: 8,
-                            shader_location: 1,
-                        },
-                    ],
-                }],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState {
-                count: SAMPLES,
-                ..Default::default()
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_solid"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: Some(blend),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview: None,
-            cache: None,
-        });
-        let textured = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("torcular-gpu-textured"),
-            layout: Some(&textured_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_textured"),
-                compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<TextureVertex>() as wgpu::BufferAddress,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
-                            offset: 0,
-                            shader_location: 0,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
-                            offset: 8,
-                            shader_location: 1,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x4,
-                            offset: 16,
-                            shader_location: 2,
-                        },
-                    ],
-                }],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState {
-                count: SAMPLES,
-                ..Default::default()
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_textured"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: Some(blend),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview: None,
-            cache: None,
-        });
+        let mut solid = Vec::with_capacity(BlendKind::ALL.len());
+        let mut textured = Vec::with_capacity(BlendKind::ALL.len());
+        for kind in BlendKind::ALL {
+            solid.push(create_solid_pipeline(
+                &device,
+                &shader,
+                &solid_layout,
+                kind.state(),
+            ));
+            textured.push(create_textured_pipeline(
+                &device,
+                &shader,
+                &textured_layout,
+                kind.state(),
+                SAMPLES,
+            ));
+        }
+        // Load passes (knockout compositing) cannot use a multisampled
+        // attachment, so they draw with a single-sample textured pipeline.
+        let textured_single = create_textured_pipeline(
+            &device,
+            &shader,
+            &textured_layout,
+            BlendKind::Normal.state(),
+            1,
+        );
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("torcular-gpu-linear"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -349,7 +285,7 @@ impl GpuRenderer {
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: Some(blend),
+                    blend: Some(BlendKind::Normal.state()),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -361,6 +297,7 @@ impl GpuRenderer {
             queue,
             solid,
             textured,
+            textured_single,
             masked,
             linear_sampler,
             nearest_sampler,
@@ -385,6 +322,8 @@ impl GpuRenderer {
             cmds: Vec::new(),
             pending: Vec::new(),
             pending_scissor: None,
+            pending_blend: BlendKind::Normal,
+            current_blend: BlendKind::Normal,
             scissor: None,
         };
         collector.emit(&list.ops);
@@ -462,14 +401,15 @@ impl GpuRenderer {
         let mut out = Vec::with_capacity(cmds.len());
         for cmd in cmds {
             match cmd {
-                Cmd::Solid(vertices, scissor) => {
-                    out.push(Prepared::Solid(vertices.clone(), *scissor))
+                Cmd::Solid(vertices, scissor, blend) => {
+                    out.push(Prepared::Solid(vertices.clone(), *scissor, *blend))
                 }
                 Cmd::Image {
                     image,
                     corners,
                     uvs,
                     tint,
+                    blend,
                     scissor,
                 } => {
                     let Some((rgba, tex_width, tex_height)) = decode_rgba(image) else {
@@ -487,6 +427,7 @@ impl GpuRenderer {
                         tint: *tint,
                         corners: *corners,
                         uvs: *uvs,
+                        blend: *blend,
                         scissor: *scissor,
                     });
                 }
@@ -514,6 +455,7 @@ impl GpuRenderer {
                         } else {
                             [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]
                         },
+                        blend: BlendKind::Normal,
                         scissor: *scissor,
                     });
                 }
@@ -546,6 +488,7 @@ impl GpuRenderer {
                             tint: [*alpha, *alpha, *alpha, *alpha],
                             corners: *corners,
                             uvs: [[0.0, 1.0], [1.0, 1.0], [0.0, 0.0], [1.0, 0.0]],
+                            blend: BlendKind::Normal,
                             scissor: None,
                         }],
                         Clear::Transparent,
@@ -596,12 +539,45 @@ impl GpuRenderer {
                 }
                 Cmd::Group {
                     cmds: inner,
+                    children,
                     alpha,
+                    blend,
                     scissor,
                 } => {
-                    let prepared = self.prepare(inner, width, height);
                     let texture = self.create_target(width, height, true);
-                    self.draw(&texture, &prepared, Clear::Transparent);
+                    if let Some(children) = children {
+                        // Knockout: every child is composited over the
+                        // group's initial (transparent) backdrop, so each
+                        // one replaces the previous where it has coverage.
+                        self.draw(&texture, &[], Clear::Transparent);
+                        let corners = [
+                            ndc(0.0, 0.0, width, height),
+                            ndc(width as f32, 0.0, width, height),
+                            ndc(0.0, height as f32, width, height),
+                            ndc(width as f32, height as f32, width, height),
+                        ];
+                        for child in children {
+                            let prepared = self.prepare(child, width, height);
+                            let scratch = self.create_target(width, height, true);
+                            self.draw(&scratch, &prepared, Clear::Transparent);
+                            self.draw(
+                                &texture,
+                                &[Prepared::Texture {
+                                    texture: scratch,
+                                    sampler: self.linear_sampler.clone(),
+                                    tint: [1.0, 1.0, 1.0, 1.0],
+                                    corners,
+                                    uvs: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+                                    blend: BlendKind::Normal,
+                                    scissor: None,
+                                }],
+                                Clear::Load,
+                            );
+                        }
+                    } else {
+                        let prepared = self.prepare(inner, width, height);
+                        self.draw(&texture, &prepared, Clear::Transparent);
+                    }
                     let w = width as f32;
                     let h = height as f32;
                     out.push(Prepared::Texture {
@@ -615,6 +591,7 @@ impl GpuRenderer {
                             ndc(w, h, width, height),
                         ],
                         uvs: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+                        blend: *blend,
                         scissor: *scissor,
                     });
                 }
@@ -625,17 +602,22 @@ impl GpuRenderer {
 
     fn draw(&self, target: &wgpu::Texture, prepared: &[Prepared], clear: Clear) {
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-        let multisampled = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("torcular-gpu-msaa"),
-            size: target.size(),
-            mip_level_count: 1,
-            sample_count: SAMPLES,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
+        let loading = matches!(clear, Clear::Load);
+        let multisampled = (!loading).then(|| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("torcular-gpu-msaa"),
+                size: target.size(),
+                mip_level_count: 1,
+                sample_count: SAMPLES,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
         });
-        let msaa_view = multisampled.create_view(&wgpu::TextureViewDescriptor::default());
+        let msaa_view = multisampled
+            .as_ref()
+            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
@@ -643,19 +625,22 @@ impl GpuRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("torcular-gpu-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &msaa_view,
-                    resolve_target: Some(&view),
+                    view: msaa_view.as_ref().unwrap_or(&view),
+                    resolve_target: if loading { None } else { Some(&view) },
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(match clear {
-                            Clear::Paper => wgpu::Color {
+                        load: match clear {
+                            Clear::Load => wgpu::LoadOp::Load,
+                            Clear::Paper => wgpu::LoadOp::Clear(wgpu::Color {
                                 r: 1.0,
                                 g: 1.0,
                                 b: 1.0,
                                 a: 1.0,
-                            },
-                            Clear::Transparent => wgpu::Color::TRANSPARENT,
-                            Clear::Colour([r, g, b, a]) => wgpu::Color { r, g, b, a },
-                        }),
+                            }),
+                            Clear::Transparent => wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            Clear::Colour([r, g, b, a]) => {
+                                wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a })
+                            }
+                        },
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -666,7 +651,7 @@ impl GpuRenderer {
             let mut current: Option<[u32; 4]> = None;
             for item in prepared {
                 let scissor = match item {
-                    Prepared::Solid(_, scissor) => *scissor,
+                    Prepared::Solid(_, scissor, _) => *scissor,
                     Prepared::Texture { scissor, .. } => *scissor,
                     Prepared::Masked { scissor, .. } => *scissor,
                 };
@@ -687,7 +672,7 @@ impl GpuRenderer {
                     continue;
                 }
                 match item {
-                    Prepared::Solid(vertices, _) => {
+                    Prepared::Solid(vertices, _, blend) => {
                         if vertices.is_empty() {
                             continue;
                         }
@@ -699,7 +684,7 @@ impl GpuRenderer {
                         });
                         self.queue
                             .write_buffer(&buffer, 0, bytemuck::cast_slice(vertices));
-                        pass.set_pipeline(&self.solid);
+                        pass.set_pipeline(&self.solid[blend.index()]);
                         pass.set_vertex_buffer(0, buffer.slice(..));
                         pass.draw(0..vertices.len() as u32, 0..1);
                     }
@@ -709,6 +694,7 @@ impl GpuRenderer {
                         tint,
                         corners,
                         uvs,
+                        blend,
                         scissor: _,
                     } => {
                         let texture_view =
@@ -745,7 +731,11 @@ impl GpuRenderer {
                         });
                         self.queue
                             .write_buffer(&buffer, 0, bytemuck::cast_slice(&vertices));
-                        pass.set_pipeline(&self.textured);
+                        pass.set_pipeline(if loading {
+                            &self.textured_single
+                        } else {
+                            &self.textured[blend.index()]
+                        });
                         pass.set_bind_group(0, &bind_group, &[]);
                         pass.set_vertex_buffer(0, buffer.slice(..));
                         pass.draw(0..vertices.len() as u32, 0..1);
@@ -905,19 +895,204 @@ fn ndc(x: f32, y: f32, width: u32, height: u32) -> [f32; 2] {
 /// Antialiasing sample count for every offscreen pass.
 const SAMPLES: u32 = 4;
 
-fn premultiplied_blend() -> wgpu::BlendState {
-    wgpu::BlendState {
-        color: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::One,
-            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-            operation: wgpu::BlendOperation::Add,
-        },
-        alpha: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::One,
-            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-            operation: wgpu::BlendOperation::Add,
-        },
+/// Blend modes wgpu's fixed-function blend can express.  The rest are painted
+/// as Normal with a warning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlendKind {
+    Normal,
+    Multiply,
+    Screen,
+    Darken,
+    Lighten,
+}
+
+impl BlendKind {
+    const ALL: [Self; 5] = [
+        Self::Normal,
+        Self::Multiply,
+        Self::Screen,
+        Self::Darken,
+        Self::Lighten,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Normal => 0,
+            Self::Multiply => 1,
+            Self::Screen => 2,
+            Self::Darken => 3,
+            Self::Lighten => 4,
+        }
     }
+
+    fn of(mode: BlendMode) -> Option<Self> {
+        match mode {
+            BlendMode::Normal => Some(Self::Normal),
+            BlendMode::Multiply => Some(Self::Multiply),
+            BlendMode::Screen => Some(Self::Screen),
+            BlendMode::Darken => Some(Self::Darken),
+            BlendMode::Lighten => Some(Self::Lighten),
+            _ => None,
+        }
+    }
+
+    fn state(self) -> wgpu::BlendState {
+        let premultiplied = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let (color, alpha) = match self {
+            Self::Normal => (premultiplied, premultiplied),
+            Self::Multiply => (
+                wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Dst,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                premultiplied,
+            ),
+            Self::Screen => (
+                wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::OneMinusDst,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                premultiplied,
+            ),
+            Self::Darken => (
+                wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Min,
+                },
+                premultiplied,
+            ),
+            Self::Lighten => (
+                wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Max,
+                },
+                premultiplied,
+            ),
+        };
+        wgpu::BlendState { color, alpha }
+    }
+}
+
+fn create_solid_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    blend: wgpu::BlendState,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("torcular-gpu-solid"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_solid"),
+            compilation_options: Default::default(),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<SolidVertex>() as wgpu::BufferAddress,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x2,
+                        offset: 0,
+                        shader_location: 0,
+                    },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x4,
+                        offset: 8,
+                        shader_location: 1,
+                    },
+                ],
+            }],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState {
+            count: SAMPLES,
+            ..Default::default()
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_solid"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                blend: Some(blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview: None,
+        cache: None,
+    })
+}
+
+fn create_textured_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    blend: wgpu::BlendState,
+    samples: u32,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("torcular-gpu-textured"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_textured"),
+            compilation_options: Default::default(),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<TextureVertex>() as wgpu::BufferAddress,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x2,
+                        offset: 0,
+                        shader_location: 0,
+                    },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x2,
+                        offset: 8,
+                        shader_location: 1,
+                    },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x4,
+                        offset: 16,
+                        shader_location: 2,
+                    },
+                ],
+            }],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState {
+            count: samples,
+            ..Default::default()
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_textured"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                blend: Some(blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview: None,
+        cache: None,
+    })
 }
 
 impl Collector {
@@ -932,14 +1107,19 @@ impl Collector {
             return;
         }
         let vertices = std::mem::take(&mut self.pending);
-        self.cmds.push(Cmd::Solid(vertices, self.pending_scissor));
+        self.cmds
+            .push(Cmd::Solid(vertices, self.pending_scissor, self.pending_blend));
     }
 
     fn push_triangle(&mut self, a: (f32, f32), b: (f32, f32), c: (f32, f32), colour: [f32; 4]) {
+        if !self.pending.is_empty() && self.current_blend != self.pending_blend {
+            self.flush();
+        }
         for (x, y) in [a, b, c] {
             let (dx, dy) = self.transform.map(x, y);
             if self.pending.is_empty() {
                 self.pending_scissor = self.scissor;
+                self.pending_blend = self.current_blend;
             }
             self.pending.push(SolidVertex {
                 position: ndc(dx, dy, self.width, self.height),
@@ -961,8 +1141,11 @@ impl Collector {
                     blend,
                     ..
                 } => {
-                    if *blend != BlendMode::Normal {
-                        self.warn("only the Normal blend mode is rasterised");
+                    match BlendKind::of(*blend) {
+                        Some(kind) => self.current_blend = kind,
+                        None => self.warn(
+                            "blend modes other than Normal, Multiply, Screen, Darken and Lighten are painted as Normal",
+                        ),
                     }
                     if let Some(colour) = fill {
                         self.fill_path(segments, *colour, *even_odd);
@@ -991,11 +1174,15 @@ impl Collector {
                     tint,
                     ..
                 } => {
-                    if *blend != BlendMode::Normal {
-                        self.warn("only the Normal blend mode is rasterised");
-                    }
-
-
+                    let kind = match BlendKind::of(*blend) {
+                        Some(kind) => kind,
+                        None => {
+                            self.warn(
+                                "blend modes other than Normal, Multiply, Screen, Darken and Lighten are painted as Normal",
+                            );
+                            BlendKind::Normal
+                        }
+                    };
                     self.flush();
                     let scissor = self.scissor;
                     let m = *matrix;
@@ -1021,6 +1208,7 @@ impl Collector {
                         } else {
                             [*alpha, *alpha, *alpha, *alpha]
                         },
+                        blend: kind,
                         scissor,
                     });
                 }
@@ -1050,36 +1238,57 @@ impl Collector {
                 DrawOp::Group {
                     alpha,
                     blend,
+                    isolated,
                     knockout,
                     ops,
                     ..
                 } => {
+                    // A group blends against the backdrop *behind* its
+                    // buffer, which fixed-function blending cannot see; keep
+                    // group composites Normal until a backdrop shader lands.
                     if *blend != BlendMode::Normal {
-                        self.warn("group blend modes other than Normal are painted as Normal");
+                        self.warn("group blend modes are painted as Normal");
                     }
+                    let kind = BlendKind::Normal;
                     if *knockout {
                         self.warn("knockout groups are painted as plain groups");
                     }
-                    let mut inner = Collector {
-                        width: self.width,
-                        height: self.height,
-                        transform: self.transform,
-                        warnings: Vec::new(),
-                        cmds: Vec::new(),
-                        pending: Vec::new(),
-                        pending_scissor: None,
-                        scissor: None,
+                    let build = |ops: &[DrawOp]| -> Vec<Cmd> {
+                        let mut inner = Collector {
+                            width: self.width,
+                            height: self.height,
+                            transform: self.transform,
+                            warnings: Vec::new(),
+                            cmds: Vec::new(),
+                            pending: Vec::new(),
+                            pending_scissor: None,
+                            pending_blend: BlendKind::Normal,
+                            current_blend: BlendKind::Normal,
+                            scissor: None,
+                        };
+                        inner.emit(ops);
+                        inner.flush();
+                        inner.cmds
                     };
-                    inner.emit(ops);
-                    inner.flush();
-                    for warning in inner.warnings.drain(..) {
-                        self.warn(&warning);
+                    let inner_cmds = build(ops);
+                    // Knockout groups composite each child over the group's
+                    // initial backdrop; with an isolated buffer that means
+                    // each child replaces the previous one where it covers.
+                    let children = if *knockout && *isolated {
+                        Some(ops.iter().map(|op| build(std::slice::from_ref(op))).collect())
+                    } else {
+                        None
+                    };
+                    if *knockout && !*isolated {
+                        self.warn("knockout groups with a non-isolated backdrop are painted as plain groups");
                     }
                     self.flush();
                     let scissor = self.scissor;
                     self.cmds.push(Cmd::Group {
-                        cmds: inner.cmds,
+                        cmds: inner_cmds,
+                        children,
                         alpha: *alpha,
+                        blend: kind,
                         scissor,
                     });
                 }
@@ -1109,6 +1318,8 @@ impl Collector {
                         cmds: Vec::new(),
                         pending: Vec::new(),
                         pending_scissor: None,
+                        pending_blend: BlendKind::Normal,
+                        current_blend: BlendKind::Normal,
                         scissor: None,
                     };
                     mask_build.emit(&mask.ops);
@@ -1124,6 +1335,8 @@ impl Collector {
                         cmds: Vec::new(),
                         pending: Vec::new(),
                         pending_scissor: None,
+                        pending_blend: BlendKind::Normal,
+                        current_blend: BlendKind::Normal,
                         scissor: None,
                     };
                     content.emit(ops);
@@ -1160,6 +1373,8 @@ impl Collector {
                         cmds: Vec::new(),
                         pending: Vec::new(),
                         pending_scissor: None,
+                        pending_blend: BlendKind::Normal,
+                        current_blend: BlendKind::Normal,
                         scissor: None,
                     };
                     content.emit(ops);

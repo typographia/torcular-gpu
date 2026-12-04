@@ -21,6 +21,8 @@ fn transparency_pages_render_close_to_the_cpu() {
         "nonisolated_blend_smask.pdf",
         "perf_transparency_alpha.pdf",
         "perf_images_stencil_masks.pdf",
+        "blendmode.pdf",
+        "knockout_blend_multiply.pdf",
     ] {
         let Some(path) = corpus(name) else {
             eprintln!("{name} not available; skipping");

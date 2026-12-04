@@ -674,8 +674,8 @@ impl GpuRenderer {
                         && (d1.0 - d3.0).abs() < 0.01;
                     let exact = aligned.then(|| {
                         (
-                            (d1.0 - d0.0).abs().round().max(1.0) as u32,
-                            (d2.1 - d0.1).abs().round().max(1.0) as u32,
+                            (d1.0 - d0.0).abs().ceil().max(1.0) as u32,
+                            (d2.1 - d0.1).abs().ceil().max(1.0) as u32,
                         )
                     });
                     let texture = self.upload_image_sized(&rgba, tex_width, tex_height, exact);

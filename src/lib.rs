@@ -678,12 +678,71 @@ impl GpuRenderer {
                             (d2.1 - d0.1).abs().ceil().max(1.0) as u32,
                         )
                     });
-                    let texture = self.upload_image_sized(&rgba, tex_width, tex_height, exact);
+                    // A stencil is coverage, not a colour image: rasterise it
+                    // straight onto the page grid so one filter produces the
+                    // device pixels pdfium's stretch engine paints.
+                    let min_x = d0.0.min(d1.0).min(d2.0).min(d3.0);
+                    let max_x = d0.0.max(d1.0).max(d2.0).max(d3.0);
+                    let min_y = d0.1.min(d1.1).min(d2.1).min(d3.1);
+                    let max_y = d0.1.max(d1.1).max(d2.1).max(d3.1);
+                    let stencil = (image.image_mask
+                        && aligned
+                        && max_x > min_x
+                        && max_y > min_y)
+                        .then(|| {
+                            let left = min_x.floor();
+                            let top = min_y.floor();
+                            let dw = (max_x.ceil() - left).max(1.0) as u32;
+                            let dh = (max_y.ceil() - top).max(1.0) as u32;
+                            let mut premultiplied = Vec::with_capacity(rgba.len());
+                            for pixel in rgba.chunks_exact(4) {
+                                let alpha = u32::from(pixel[3]);
+                                premultiplied
+                                    .push(((u32::from(pixel[0]) * alpha + 127) / 255) as u8);
+                                premultiplied
+                                    .push(((u32::from(pixel[1]) * alpha + 127) / 255) as u8);
+                                premultiplied
+                                    .push(((u32::from(pixel[2]) * alpha + 127) / 255) as u8);
+                                premultiplied.push(pixel[3]);
+                            }
+                            let data = resample_area_phase(
+                                &premultiplied,
+                                tex_width,
+                                tex_height,
+                                dw,
+                                dh,
+                                f64::from(min_x - left),
+                                f64::from(min_y - top),
+                                (max_x - min_x).round().max(1.0) as u32,
+                                (max_y - min_y).round().max(1.0) as u32,
+                            );
+                            (self.upload_premultiplied(&data, dw, dh), left, top, dw, dh)
+                        });
+                    let texture = match &stencil {
+                        Some((texture, ..)) => texture.clone(),
+                        None => self.upload_image_sized(&rgba, tex_width, tex_height, exact),
+                    };
                     // pdfium stretches an image onto a whole-pixel rect, so
                     // snap the quad to the same grid when it is axis-aligned.
-                    // A stencil keeps pdfium's fractional placement; a colour
-                    // image is stretched onto a whole-pixel rect.
-                    let corners = match exact.filter(|_| !image.image_mask) {
+                    let corners = if let Some((_, left, top, dw, dh)) = stencil.as_ref() {
+                        let (left, top) = (*left, *top);
+                        let (dw, dh) = (*dw as f32, *dh as f32);
+                        let place = |corner: (f32, f32)| {
+                            let x = if (corner.0 - left) <= (left + dw - corner.0) {
+                                left
+                            } else {
+                                left + dw
+                            };
+                            let y = if (corner.1 - top) <= (top + dh - corner.1) {
+                                top
+                            } else {
+                                top + dh
+                            };
+                            ndc(x, y, width, height)
+                        };
+                        [place(d0), place(d1), place(d2), place(d3)]
+                    } else {
+                        match exact {
                         Some((dw, dh)) => {
                             let min_x = d0.0.min(d1.0).min(d2.0).min(d3.0);
                             let max_x = d0.0.max(d1.0).max(d2.0).max(d3.0);
@@ -709,6 +768,7 @@ impl GpuRenderer {
                             [place(d0), place(d1), place(d2), place(d3)]
                         }
                         None => *corners,
+                        }
                     };
                     let sampler = if image.image_mask {
                         self.linear_sampler.clone()
@@ -1633,6 +1693,11 @@ impl GpuRenderer {
         self.upload_image_sized(rgba, width, height, None)
     }
 
+    /// Uploads data that is already premultiplied, building the mip chain.
+    fn upload_premultiplied(&self, data: &[u8], width: u32, height: u32) -> wgpu::Texture {
+        self.write_texture(data, width.max(1), height.max(1))
+    }
+
     /// The target is the device size the image will cover; when it is smaller
     /// than the source the samples are area-averaged to exactly that grid,
     /// which is what pdfium's stretch engine produces.
@@ -1662,6 +1727,10 @@ impl GpuRenderer {
             }
             _ => (premultiplied, width, height),
         };
+        self.write_texture(&premultiplied, width, height)
+    }
+
+    fn write_texture(&self, premultiplied: &[u8], width: u32, height: u32) -> wgpu::Texture {
         // Minification is area-averaged on the CPU, so ship a box-filtered mip
         // chain and let the sampler pick the level the way pdfium's stretch
         // engine would.
@@ -1682,7 +1751,8 @@ impl GpuRenderer {
                 | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let (mut level_data, mut level_width, mut level_height) = (premultiplied, width, height);
+        let (mut level_data, mut level_width, mut level_height) =
+            (premultiplied.to_vec(), width, height);
         for level in 0..levels {
             // write_texture wants a 256-byte row alignment on some backends,
             // so stage into a padded buffer first.
@@ -2702,18 +2772,38 @@ const JPEG_DECODE_MAX: u32 = 8192;
 /// pdfium's stretch engine weights each destination pixel by the source
 /// overlap it covers.
 fn resample_area(rgba: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    resample_area_phase(rgba, sw, sh, dw, dh, 0.0, 0.0, dw, dh)
+}
+
+/// Area resample onto a page-aligned grid.  Tile pixel k starts at
+/// (k - phase) in device pixels and covers one pixel; span is the device width
+/// the source covers, so the weights follow the page grid rather than an
+/// image-aligned one.
+#[allow(clippy::too_many_arguments)]
+fn resample_area_phase(
+    rgba: &[u8],
+    sw: u32,
+    sh: u32,
+    dw: u32,
+    dh: u32,
+    phase_x: f64,
+    phase_y: f64,
+    span_x: u32,
+    span_y: u32,
+) -> Vec<u8> {
     let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
+    let (span_x, span_y) = (f64::from(span_x.max(1)), f64::from(span_y.max(1)));
     let mut out = vec![0u8; dw * dh * 4];
     for dy in 0..dh {
-        let y0 = dy as f64 * sh as f64 / dh as f64;
-        let y1 = (dy + 1) as f64 * sh as f64 / dh as f64;
-        let sy0 = y0.floor() as usize;
-        let sy1 = (y1.ceil() as usize).min(sh);
+        let y0 = (dy as f64 - phase_y) * sh as f64 / span_y;
+        let y1 = (dy as f64 + 1.0 - phase_y) * sh as f64 / span_y;
+        let sy0 = y0.floor().max(0.0) as usize;
+        let sy1 = (y1.ceil().max(0.0) as usize).min(sh);
         for dx in 0..dw {
-            let x0 = dx as f64 * sw as f64 / dw as f64;
-            let x1 = (dx + 1) as f64 * sw as f64 / dw as f64;
-            let sx0 = x0.floor() as usize;
-            let sx1 = (x1.ceil() as usize).min(sw);
+            let x0 = (dx as f64 - phase_x) * sw as f64 / span_x;
+            let x1 = (dx as f64 + 1.0 - phase_x) * sw as f64 / span_x;
+            let sx0 = x0.floor().max(0.0) as usize;
+            let sx1 = (x1.ceil().max(0.0) as usize).min(sw);
             let mut sum = [0.0f64; 4];
             let mut weight = 0.0f64;
             for sy in sy0..sy1 {

@@ -2865,20 +2865,38 @@ impl Collector {
                 }
             }
         }
-        let Ok(font) = FontRef::from_index(face, face_index) else {
-            self.warn("a glyph face could not be parsed");
-            return;
-        };
-        let Some(glyph) = font.outline_glyphs().get(GlyphId::new(gid)) else {
+        let settings = DrawSettings::unhinted(Size::new(1.0), LocationRef::default());
+        let mut path = None;
+        if let Ok(font) = FontRef::from_index(face, face_index) {
+            if let Some(glyph) = font.outline_glyphs().get(GlyphId::new(gid)) {
+                if glyph.draw(settings, &mut pen).is_ok() {
+                    path = Some(pen.path.build());
+                }
+            }
+        }
+        // A bare Type 1 (/FontFile) or bare CFF program is not an sfnt, so
+        // skrifa cannot open it; the translated page keeps such a source
+        // face for verbatim runs.  FreeType supplies the same unhinted
+        // outline the CPU rasteriser uses.
+        #[cfg(not(target_arch = "wasm32"))]
+        if path.is_none() {
+            if let Some(events) = torcular_freetype::glyph_outline_events(face, gid, 1.0, false) {
+                if !events.is_empty() {
+                    let mut fallback = OutlineToPath {
+                        path: LyonPath::builder(),
+                        linear,
+                        origin,
+                        started: false,
+                    };
+                    fallback.push_outline_events(&events);
+                    path = Some(fallback.path.build());
+                }
+            }
+        }
+        let Some(path) = path else {
             self.warn("a glyph has no outline");
             return;
         };
-        let settings = DrawSettings::unhinted(Size::new(1.0), LocationRef::default());
-        if glyph.draw(settings, &mut pen).is_err() {
-            self.warn("a glyph outline failed to draw");
-            return;
-        }
-        let path = pen.path.build();
         let mut tessellator = FillTessellator::new();
         let mut geometry: VertexBuffers<lyon::math::Point, u32> = VertexBuffers::new();
         if tessellator
@@ -3754,6 +3772,46 @@ impl OutlineToPath {
         let px = self.linear[0] * x + self.linear[2] * y + self.origin.x as f32 / 1.0e6;
         let py = self.linear[1] * x + self.linear[3] * y + self.origin.y as f32 / 1.0e6;
         lyon_point(px, py)
+    }
+
+    /// Feed a FreeType outline (em units, y-up) through the same
+    /// linear+origin map skrifa outlines use.  FreeType emits no explicit
+    /// close; a new contour starts at each MoveTo, so close the previous
+    /// one there and at the end.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn push_outline_events(&mut self, events: &[torcular_freetype::OutlineEvent]) {
+        use torcular_freetype::OutlineEvent;
+        let mut open = false;
+        for event in events {
+            match *event {
+                OutlineEvent::MoveTo(x, y) => {
+                    if open {
+                        self.path.close();
+                    }
+                    self.path.begin(self.map(x as f32, y as f32));
+                    open = true;
+                }
+                OutlineEvent::LineTo(x, y) => {
+                    self.path.line_to(self.map(x as f32, y as f32));
+                }
+                OutlineEvent::QuadTo(cx, cy, x, y) => {
+                    self.path.quadratic_bezier_to(
+                        self.map(cx as f32, cy as f32),
+                        self.map(x as f32, y as f32),
+                    );
+                }
+                OutlineEvent::CubicTo(cx0, cy0, cx1, cy1, x, y) => {
+                    self.path.cubic_bezier_to(
+                        self.map(cx0 as f32, cy0 as f32),
+                        self.map(cx1 as f32, cy1 as f32),
+                        self.map(x as f32, y as f32),
+                    );
+                }
+            }
+        }
+        if open {
+            self.path.close();
+        }
     }
 }
 

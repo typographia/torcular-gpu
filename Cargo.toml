@@ -1,29 +1,33 @@
 [package]
 name = "torcular-gpu"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-rust-version.workspace = true
+description = "wgpu backend for Torcular display lists."
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/typographia/torcular-gpu"
+rust-version = "1.88"
 
 [dependencies]
-torcular-display = { path = "../torcular-display" }
-torcular-layout = { path = "../torcular-layout" }
-torcular-freetype = { path = "../torcular-freetype" }
+torcular-display = { git = "https://github.com/typographia/torcular-display.git", rev = "42d632a716f85ffb95b8811418af9691966c3a80" }
+torcular-layout = { git = "https://github.com/typographia/torcular-layout.git", rev = "871c3bb0cf1a2235d2edb051755edf430de99b55" }
+torcular-freetype = { git = "https://github.com/typographia/torcular-freetype.git", rev = "d762b1b203e2952173fe9c5a2ccc0695a8d33e30" }
 wgpu = "24"
 pollster = "0.4"
 lyon = "1.0"
 bytemuck = { version = "1", features = ["derive"] }
 skrifa = "0.45"
 jpeg-decoder = "0.3"
-hayro-jpeg2000 = { version = "0.5", default-features = false, features = ["std"] }
+hayro-jpeg2000 = { git = "https://github.com/typographia/hayro.git", rev = "67886ea2b5c45c2fafc372d35f9b21e9628e47fc", default-features = false, features = ["std"] }
 rustc-hash = "2.1"
 
 [dev-dependencies]
-torcular-content = { path = "../torcular-content" }
-torcular-render = { path = "../torcular-render" }
-torcular-syntax = { path = "../torcular-syntax" }
+torcular-content = { git = "https://github.com/typographia/torcular-content.git", rev = "821f323bf648e3041ced5e6ada6101a5e236e25c" }
+torcular-render = { git = "https://github.com/typographia/torcular-render.git", rev = "0c6f1f7293d061487af0243408c4a970d592c8fc" }
+torcular-syntax = { git = "https://github.com/typographia/torcular-syntax.git", rev = "32d00380acef207583580c6649ad647c29be82ed" }
 png = "0.18"
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

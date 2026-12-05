@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use torcular_display::Viewport;
 
 fn fixture() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../torcular-content/tests/fixtures/a11y_160f.pdf")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/a11y_160f.pdf")
 }
 
 fn luma_from_rgba(rgba: &[u8], width: usize, height: usize) -> Vec<f32> {

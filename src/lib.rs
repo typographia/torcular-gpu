@@ -1837,7 +1837,9 @@ impl GpuRenderer {
 /// A path or image whose blend mode needs the backdrop shader.
 fn shader_blend(op: &DrawOp) -> Option<BlendMode> {
     let mode = match op {
-        DrawOp::Path { blend, .. } | DrawOp::Image { blend, .. } => *blend,
+        DrawOp::Path { blend, .. }
+        | DrawOp::GlyphPath { blend, .. }
+        | DrawOp::Image { blend, .. } => *blend,
         _ => return None,
     };
     (BlendKind::of(mode).is_none()).then_some(mode)
@@ -1846,10 +1848,13 @@ fn shader_blend(op: &DrawOp) -> Option<BlendMode> {
 /// The same op with its blend reset, so a wrapper group can own the mode.
 fn without_blend(op: &DrawOp) -> Option<DrawOp> {
     match op {
-        DrawOp::Path { blend, .. } => {
+        DrawOp::Path { blend, .. } | DrawOp::GlyphPath { blend, .. } => {
             let mut copy = op.clone();
-            if let DrawOp::Path { blend: slot, .. } = &mut copy {
-                *slot = BlendMode::Normal;
+            match &mut copy {
+                DrawOp::Path { blend: slot, .. } | DrawOp::GlyphPath { blend: slot, .. } => {
+                    *slot = BlendMode::Normal;
+                }
+                _ => {}
             }
             let _ = blend;
             Some(copy)
@@ -2231,10 +2236,13 @@ impl Collector {
 
     fn emit(&mut self, ops: &[DrawOp]) {
         for op in ops {
-            let same_run = matches!(
-                op,
-                DrawOp::Path { glyph: Some(snap), .. } if Some(snap.run) == self.glyph_run
-            );
+            let same_run = match op {
+                DrawOp::Path {
+                    glyph: Some(snap), ..
+                }
+                | DrawOp::GlyphPath { glyph: snap, .. } => Some(snap.run) == self.glyph_run,
+                _ => false,
+            };
             if !same_run {
                 self.flush_glyph_paths();
             }
@@ -2275,6 +2283,57 @@ impl Collector {
                 }
             }
             match op {
+                DrawOp::GlyphPath {
+                    outline,
+                    origin,
+                    fill,
+                    blend,
+                    glyph: snap,
+                    ..
+                } => {
+                    let to_micro = |p: torcular_display::ClipPoint| torcular_layout::Point {
+                        x: origin.x + (f64::from(p.x) * 1.0e6).round() as i64,
+                        y: origin.y + (f64::from(p.y) * 1.0e6).round() as i64,
+                    };
+                    let segments: Vec<PathSegment> = outline
+                        .segments
+                        .iter()
+                        .map(|segment| match segment {
+                            torcular_display::PathSegment::MoveTo(p) => {
+                                PathSegment::MoveTo(to_micro(*p))
+                            }
+                            torcular_display::PathSegment::LineTo(p) => {
+                                PathSegment::LineTo(to_micro(*p))
+                            }
+                            torcular_display::PathSegment::CubicTo {
+                                control1,
+                                control2,
+                                to,
+                            } => PathSegment::CubicTo {
+                                control1: to_micro(*control1),
+                                control2: to_micro(*control2),
+                                to: to_micro(*to),
+                            },
+                            torcular_display::PathSegment::Close => PathSegment::Close,
+                        })
+                        .collect();
+                    let kind = BlendKind::of(*blend).unwrap_or(BlendKind::Normal);
+                    if self.glyph_run != Some(snap.run) {
+                        self.flush_glyph_paths();
+                        self.glyph_run = Some(snap.run);
+                    }
+                    self.glyph_paths.push(GlyphPath {
+                        segments,
+                        fill: *fill,
+                        stroke: None,
+                        width: 0.0,
+                        style: None,
+                        even_odd: false,
+                        blend: kind,
+                        snap: snap.clone(),
+                    });
+                    continue;
+                }
                 DrawOp::Path {
                     segments,
                     fill,

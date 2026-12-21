@@ -2239,8 +2239,8 @@ impl Collector {
             let same_run = match op {
                 DrawOp::Path {
                     glyph: Some(snap), ..
-                }
-                | DrawOp::GlyphPath { glyph: snap, .. } => Some(snap.run) == self.glyph_run,
+                } => Some(snap.run) == self.glyph_run,
+                DrawOp::GlyphPath { glyph: snap, .. } => Some(snap.run) == self.glyph_run,
                 _ => false,
             };
             if !same_run {
@@ -2362,7 +2362,7 @@ impl Collector {
                             style: stroke_style.clone(),
                             even_odd: *even_odd,
                             blend: kind,
-                            snap: snap.clone(),
+                            snap: **snap,
                         });
                         continue;
                     }

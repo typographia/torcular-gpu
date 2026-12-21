@@ -2285,12 +2285,12 @@ impl Collector {
             match op {
                 DrawOp::GlyphPath {
                     outline,
-                    origin,
                     fill,
                     blend,
                     glyph: snap,
                     ..
                 } => {
+                    let origin = snap.origin;
                     let to_micro = |p: torcular_display::ClipPoint| torcular_layout::Point {
                         x: origin.x + (f64::from(p.x) * 1.0e6).round() as i64,
                         y: origin.y + (f64::from(p.y) * 1.0e6).round() as i64,
@@ -2357,7 +2357,7 @@ impl Collector {
                         self.glyph_paths.push(GlyphPath {
                             segments: segments.clone(),
                             fill: *fill,
-                            stroke: *stroke,
+                            stroke: stroke.as_deref().copied(),
                             width: *width,
                             style: stroke_style.clone(),
                             even_odd: *even_odd,
@@ -2376,7 +2376,7 @@ impl Collector {
                         self.fill_path(segments, *colour, *even_odd);
                     }
                     if let Some(colour) = stroke {
-                        self.stroke_path(segments, *colour, *width, stroke_style.as_deref());
+                        self.stroke_path(segments, **colour, *width, stroke_style.as_deref());
                     }
                 }
                 DrawOp::Glyph {

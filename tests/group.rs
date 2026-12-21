@@ -200,7 +200,7 @@ fn dashed_stroke_leaves_gaps() {
         segments: vec![PathSegment::MoveTo(p(0.0, 5.5)), PathSegment::LineTo(p(10.0, 5.5))],
         bbox: rect(0, 5_000_000, 10_000_000, 6_000_000),
         fill: None,
-        stroke: Some([0.0, 0.0, 0.0, 1.0]),
+        stroke: Some(Box::new([0.0, 0.0, 0.0, 1.0])),
         width: 1.0,
         stroke_style: Some(std::sync::Arc::new(StrokeStyle {
             cap: StrokeCap::Butt,

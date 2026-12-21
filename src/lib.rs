@@ -3258,9 +3258,9 @@ fn intersect(a: [u32; 4], b: Option<[u32; 4]>) -> Option<[u32; 4]> {
 }
 
 /// A clip path that is exactly an axis-aligned rectangle in page space.
-fn is_axis_aligned_rect(segments: &[PathSegment], bbox: Rect) -> bool {
+fn is_axis_aligned_rect(segments: &torcular_display::ClipPath, bbox: Rect) -> bool {
     let mut points = Vec::new();
-    for segment in segments {
+    for segment in segments.as_slice() {
         match segment {
             PathSegment::MoveTo(p) | PathSegment::LineTo(p) => points.push((p.x, p.y)),
             PathSegment::Close => {}
@@ -3270,7 +3270,13 @@ fn is_axis_aligned_rect(segments: &[PathSegment], bbox: Rect) -> bool {
     if points.len() != 4 {
         return false;
     }
-    let (left, right, bottom, top) = (bbox.left, bbox.right, bbox.bottom, bbox.top);
+    let as_f32 = |value: i64| value as f32 / 1_000_000.0;
+    let (left, right, bottom, top) = (
+        as_f32(bbox.left),
+        as_f32(bbox.right),
+        as_f32(bbox.bottom),
+        as_f32(bbox.top),
+    );
     points
         .iter()
         .all(|(x, y)| (*x == left || *x == right) && (*y == bottom || *y == top))

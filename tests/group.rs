@@ -95,7 +95,7 @@ fn clip_op_scissors_to_its_bbox() {
     };
     let clip = DrawOp::Clip {
         bbox: rect(2_000_000, 2_000_000, 6_000_000, 6_000_000),
-        segments: rect_path(2.0, 2.0, 6.0, 6.0),
+        segments: rect_path(2.0, 2.0, 6.0, 6.0).into(),
         even_odd: false,
         stroke: None,
         ops: vec![black_square()],

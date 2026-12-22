@@ -95,7 +95,9 @@ fn two_overlapping_stencils_composite_like_the_cpu() {
         &search,
     );
     interpreter.set_paint_glyphs(false);
-    interpreter.run_page(&document, page_info.object_id).expect("run");
+    interpreter
+        .run_page(&document, page_info.object_id)
+        .expect("run");
     let (_, list) = interpreter.finish_page();
     let Some(source) = list
         .ops
@@ -107,8 +109,18 @@ fn two_overlapping_stencils_composite_like_the_cpu() {
         return;
     };
     let page = torcular_layout::PageBox {
-        media: Rect { left: 0, bottom: 0, right: 20_000_000, top: 20_000_000 },
-        crop: Rect { left: 0, bottom: 0, right: 20_000_000, top: 20_000_000 },
+        media: Rect {
+            left: 0,
+            bottom: 0,
+            right: 20_000_000,
+            top: 20_000_000,
+        },
+        crop: Rect {
+            left: 0,
+            bottom: 0,
+            right: 20_000_000,
+            top: 20_000_000,
+        },
         rotate: 0,
         user_unit_micro: 1_000_000,
     };
@@ -121,7 +133,10 @@ fn two_overlapping_stencils_composite_like_the_cpu() {
         ],
     };
     let viewport = torcular_display::Viewport::from_page_box(&page, 72.0);
-    let (w, h) = (viewport.pixel_width() as usize, viewport.pixel_height() as usize);
+    let (w, h) = (
+        viewport.pixel_width() as usize,
+        viewport.pixel_height() as usize,
+    );
     let frame = gpu.render(&list, w as u32, h as u32, viewport.transform());
     let pixmap = torcular_render::render(&list, &viewport).expect("cpu render");
     let mut cpu = Vec::new();
@@ -148,12 +163,20 @@ fn two_overlapping_stencils_composite_like_the_cpu() {
     let (x, y) = worst_at;
     let i = (y * w + x) * 3;
     let g = (y * w + x) * 4;
-    eprintln!("worst {worst} at {worst_at:?}: cpu {:?} gpu {:?}", &cpu[i..i + 3], &frame.rgba[g..g + 3]);
+    eprintln!(
+        "worst {worst} at {worst_at:?}: cpu {:?} gpu {:?}",
+        &cpu[i..i + 3],
+        &frame.rgba[g..g + 3]
+    );
     // Sample the single blue tile away from the other mask.
     let sample = (4usize, 16usize);
     let si = (sample.1 * w + sample.0) * 3;
     let sg = (sample.1 * w + sample.0) * 4;
-    eprintln!("single blue at {sample:?}: cpu {:?} gpu {:?}", &cpu[si..si + 3], &frame.rgba[sg..sg + 3]);
+    eprintln!(
+        "single blue at {sample:?}: cpu {:?} gpu {:?}",
+        &cpu[si..si + 3],
+        &frame.rgba[sg..sg + 3]
+    );
     for y in 0..h {
         let mut line = String::new();
         let mut gline = String::new();
@@ -167,13 +190,15 @@ fn two_overlapping_stencils_composite_like_the_cpu() {
                 (0, 255, 255) => 'C',
                 _ => '?',
             });
-            gline.push(match (frame.rgba[g], frame.rgba[g + 1], frame.rgba[g + 2]) {
-                (255, 0, 0) => 'R',
-                (0, 0, 255) => 'B',
-                (0, 255, 0) => 'G',
-                (0, 255, 255) => 'C',
-                _ => '?',
-            });
+            gline.push(
+                match (frame.rgba[g], frame.rgba[g + 1], frame.rgba[g + 2]) {
+                    (255, 0, 0) => 'R',
+                    (0, 0, 255) => 'B',
+                    (0, 255, 0) => 'G',
+                    (0, 255, 255) => 'C',
+                    _ => '?',
+                },
+            );
         }
         eprintln!("{line}   {gline}");
     }

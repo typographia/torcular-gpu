@@ -94,9 +94,7 @@ fn fill(segments: Vec<PathSegment>, colour: [f32; 4], even_odd: bool) -> DrawOp 
 
 fn luma_buf(rgba: &[u8]) -> Vec<f32> {
     rgba.chunks_exact(4)
-        .map(|pixel| {
-            (u32::from(pixel[0]) + u32::from(pixel[1]) + u32::from(pixel[2])) as f32 / 3.0
-        })
+        .map(|pixel| (u32::from(pixel[0]) + u32::from(pixel[1]) + u32::from(pixel[2])) as f32 / 3.0)
         .collect()
 }
 
@@ -120,7 +118,11 @@ fn windfoil_fills_match_lyon_and_cpu_shape() {
     let (width, height) = (96u32, 96u32);
     let frame = windfoil.render(&list, width, height, Affine::IDENTITY);
     let reference = lyon.render(&list, width, height, Affine::IDENTITY);
-    assert!(frame.warnings.is_empty(), "unexpected warnings: {:?}", frame.warnings);
+    assert!(
+        frame.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        frame.warnings
+    );
     assert_eq!(frame.rgba.len(), (width * height * 4) as usize);
 
     let a = luma_buf(&frame.rgba);
@@ -145,9 +147,15 @@ fn windfoil_fills_match_lyon_and_cpu_shape() {
     let paper = pixel(1, 1);
     assert_eq!(paper, [255, 255, 255, 255], "paper is white");
     let black = pixel(20, 20);
-    assert!(black[0] <= 2 && black[1] <= 2 && black[2] <= 2, "black rect got {black:?}");
+    assert!(
+        black[0] <= 2 && black[1] <= 2 && black[2] <= 2,
+        "black rect got {black:?}"
+    );
     let red = pixel(32, 62);
-    assert!(red[0] >= 252 && red[1] <= 3 && red[2] <= 3, "red circle got {red:?}");
+    assert!(
+        red[0] >= 252 && red[1] <= 3 && red[2] <= 3,
+        "red circle got {red:?}"
+    );
     let blue_half = pixel(62, 62);
     assert!(
         blue_half == [128, 128, 255, 255] || blue_half == [127, 127, 255, 255],
@@ -182,7 +190,11 @@ fn windfoil_respects_translation_and_scale() {
         return;
     };
     let list = DisplayList {
-        ops: vec![fill(circle_path(10.0, 10.0, 6.0), [0.0, 0.5, 0.0, 1.0], false)],
+        ops: vec![fill(
+            circle_path(10.0, 10.0, 6.0),
+            [0.0, 0.5, 0.0, 1.0],
+            false,
+        )],
     };
     let transform = Affine::from_row(2.5, 0.0, 0.0, 2.5, 12.0, 18.0);
     let frame = windfoil.render(&list, 80, 80, transform);
@@ -190,7 +202,10 @@ fn windfoil_respects_translation_and_scale() {
     let a = luma_buf(&frame.rgba);
     let b = luma_buf(&reference.rgba);
     let mean_diff = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).sum::<f32>() / a.len() as f32;
-    assert!(mean_diff < 6.0, "transformed windfoil vs lyon mean diff {mean_diff}");
+    assert!(
+        mean_diff < 6.0,
+        "transformed windfoil vs lyon mean diff {mean_diff}"
+    );
     let at = |x: usize, y: usize| frame.rgba[(y * 80 + x) * 4];
     assert!(at(37, 43) < 10, "scaled circle centre is inked");
     assert_eq!(at(2, 2), 255, "outside stays white");

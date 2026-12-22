@@ -167,7 +167,10 @@ fn alpha_soft_mask_scales_coverage() {
     };
     let frame = gpu.render(&DisplayList { ops: vec![soft] }, 10, 10, Affine::IDENTITY);
     let value = frame.rgba[(5 * 10 + 5) * 4];
-    assert!((126..=129).contains(&value), "50% alpha mask should halve the black, got {value}");
+    assert!(
+        (126..=129).contains(&value),
+        "50% alpha mask should halve the black, got {value}"
+    );
 }
 
 fn black_square_expanded() -> DrawOp {
@@ -197,7 +200,10 @@ fn dashed_stroke_leaves_gaps() {
         y: (y * 1.0e6) as i64,
     };
     let dash = DrawOp::Path {
-        segments: vec![PathSegment::MoveTo(p(0.0, 5.5)), PathSegment::LineTo(p(10.0, 5.5))],
+        segments: vec![
+            PathSegment::MoveTo(p(0.0, 5.5)),
+            PathSegment::LineTo(p(10.0, 5.5)),
+        ],
         bbox: rect(0, 5_000_000, 10_000_000, 6_000_000),
         fill: None,
         stroke: Some(Box::new([0.0, 0.0, 0.0, 1.0])),
@@ -233,7 +239,12 @@ fn knockout_group_replaces_instead_of_accumulating() {
         return;
     };
     use torcular_display::{PathSegment, StrokeCap, StrokeJoin, StrokeStyle};
-    let _ = (StrokeCap::Butt, StrokeJoin::Miter, StrokeStyle::default(), std::marker::PhantomData::<PathSegment>);
+    let _ = (
+        StrokeCap::Butt,
+        StrokeJoin::Miter,
+        StrokeStyle::default(),
+        std::marker::PhantomData::<PathSegment>,
+    );
     let red = DrawOp::Path {
         segments: rect_path(0.0, 0.0, 6.0, 10.0),
         bbox: rect(0, 0, 6_000_000, 10_000_000),
@@ -269,7 +280,11 @@ fn knockout_group_replaces_instead_of_accumulating() {
     let frame = gpu.render(&DisplayList { ops: vec![group] }, 10, 10, Affine::IDENTITY);
     let at = |x: usize, y: usize| {
         let offset = (y * 10 + x) * 4;
-        (frame.rgba[offset], frame.rgba[offset + 1], frame.rgba[offset + 2])
+        (
+            frame.rgba[offset],
+            frame.rgba[offset + 1],
+            frame.rgba[offset + 2],
+        )
     };
     let red_only = at(2, 5);
     let overlap = at(5, 5);
@@ -278,12 +293,20 @@ fn knockout_group_replaces_instead_of_accumulating() {
     // Each child composites over the group's initial backdrop and replaces the
     // previous one by its coverage, so the 50% blue lands on the group buffer
     // (not on the red sibling's accumulated colour).
-    assert!((red_only.0 as i32 - 255).abs() < 6 && (red_only.1 as i32 - 127).abs() < 8, "red half over white");
     assert!(
-        (overlap.0 as i32 - 127).abs() < 8 && (overlap.1 as i32 - 64).abs() < 8 && (overlap.2 as i32 - 191).abs() < 8,
+        (red_only.0 as i32 - 255).abs() < 6 && (red_only.1 as i32 - 127).abs() < 8,
+        "red half over white"
+    );
+    assert!(
+        (overlap.0 as i32 - 127).abs() < 8
+            && (overlap.1 as i32 - 64).abs() < 8
+            && (overlap.2 as i32 - 191).abs() < 8,
         "knockout overlap is blue over the initial backdrop"
     );
-    assert!((blue_only.0 as i32 - 127).abs() < 6 && blue_only.2 > 240, "blue half over white");
+    assert!(
+        (blue_only.0 as i32 - 127).abs() < 6 && blue_only.2 > 240,
+        "blue half over white"
+    );
 }
 
 #[test]
@@ -324,14 +347,31 @@ fn blend_group_multiplies_with_the_backdrop() {
         gray: false,
         ops: vec![blue_half],
     };
-    let frame = gpu.render(&DisplayList { ops: vec![red_page, group] }, 10, 10, Affine::IDENTITY);
+    let frame = gpu.render(
+        &DisplayList {
+            ops: vec![red_page, group],
+        },
+        10,
+        10,
+        Affine::IDENTITY,
+    );
     let at = |x: usize, y: usize| {
         let offset = (y * 10 + x) * 4;
-        (frame.rgba[offset], frame.rgba[offset + 1], frame.rgba[offset + 2])
+        (
+            frame.rgba[offset],
+            frame.rgba[offset + 1],
+            frame.rgba[offset + 2],
+        )
     };
     let multiplied = at(2, 5);
     let untouched = at(8, 5);
     eprintln!("blend group: multiplied {multiplied:?} untouched {untouched:?}");
-    assert!(multiplied.0 < 8 && multiplied.1 < 8 && multiplied.2 < 8, "red x blue is black");
-    assert!(untouched.0 > 240 && untouched.1 < 8, "outside the group stays red");
+    assert!(
+        multiplied.0 < 8 && multiplied.1 < 8 && multiplied.2 < 8,
+        "red x blue is black"
+    );
+    assert!(
+        untouched.0 > 240 && untouched.1 < 8,
+        "outside the group stays red"
+    );
 }

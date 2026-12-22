@@ -93,11 +93,18 @@ fn photo_textures_land_on_the_cpu_ink() {
             .collect();
         let cpu_ink = ink(&cpu_luma);
         let gpu_ink = ink(&gpu_luma);
-        assert!(cpu_ink.len() > 1000, "{name}: expected a photo, got {} ink", cpu_ink.len());
+        assert!(
+            cpu_ink.len() > 1000,
+            "{name}: expected a photo, got {} ink",
+            cpu_ink.len()
+        );
         let near = |points: &[(i32, i32)], targets: &[(i32, i32)]| {
             let mut hit = 0usize;
             for (x, y) in points {
-                if targets.iter().any(|(tx, ty)| (tx - x).abs() <= 1 && (ty - y).abs() <= 1) {
+                if targets
+                    .iter()
+                    .any(|(tx, ty)| (tx - x).abs() <= 1 && (ty - y).abs() <= 1)
+                {
                     hit += 1;
                 }
             }
@@ -116,7 +123,15 @@ fn photo_textures_land_on_the_cpu_ink() {
             cpu_ink.len(),
             gpu_ink.len()
         );
-        assert!(gpu_hit > 0.85, "{name}: only {:.0}% of GPU ink near CPU ink", gpu_hit * 100.0);
-        assert!(cpu_hit > 0.85, "{name}: only {:.0}% of CPU ink near GPU ink", cpu_hit * 100.0);
+        assert!(
+            gpu_hit > 0.85,
+            "{name}: only {:.0}% of GPU ink near CPU ink",
+            gpu_hit * 100.0
+        );
+        assert!(
+            cpu_hit > 0.85,
+            "{name}: only {:.0}% of CPU ink near GPU ink",
+            cpu_hit * 100.0
+        );
     }
 }

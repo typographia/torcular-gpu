@@ -594,7 +594,10 @@ fn texture_dims(texels: u32) -> (u32, u32) {
     (width, height)
 }
 
-fn to_micro(point: &torcular_display::ClipPoint, origin: torcular_layout::Point) -> torcular_layout::Point {
+fn to_micro(
+    point: &torcular_display::ClipPoint,
+    origin: torcular_layout::Point,
+) -> torcular_layout::Point {
     torcular_layout::Point {
         x: origin.x + (f64::from(point.x) * 1.0e6).round() as i64,
         y: origin.y + (f64::from(point.y) * 1.0e6).round() as i64,
@@ -676,10 +679,7 @@ fn path_pieces(segments: &[PathSegment], transform: Affine) -> Vec<[f32; 6]> {
 fn push_line(p0: (f32, f32), p1: (f32, f32), pieces: &mut Vec<[f32; 6]>) {
     let cx = (p0.0 + p1.0) * 0.5;
     let cy = (p0.1 + p1.1) * 0.5;
-    push_monotone_pieces(
-        [p0.0, p0.1, cx, cy, p1.0, p1.1],
-        pieces,
-    );
+    push_monotone_pieces([p0.0, p0.1, cx, cy, p1.0, p1.1], pieces);
 }
 
 fn split_cubic(c: [[f32; 2]; 4], t: f32) -> ([[f32; 2]; 4], [[f32; 2]; 4]) {
@@ -692,10 +692,7 @@ fn split_cubic(c: [[f32; 2]; 4], t: f32) -> ([[f32; 2]; 4], [[f32; 2]; 4]) {
     let p012 = lerp(p01, p12);
     let p123 = lerp(p12, p23);
     let mid = lerp(p012, p123);
-    (
-        [c[0], p01, p012, mid],
-        [mid, p123, p23, c[3]],
-    )
+    ([c[0], p01, p012, mid], [mid, p123, p23, c[3]])
 }
 
 fn cubic_to_quads(
@@ -763,7 +760,11 @@ fn push_monotone_pieces(q: [f32; 6], out: &mut Vec<[f32; 6]>) {
     for split in [first, second] {
         let Some(t) = split else { continue };
         let denom = 1.0 - consumed;
-        let local = if denom > 0.0 { (t - consumed) / denom } else { 1.0 };
+        let local = if denom > 0.0 {
+            (t - consumed) / denom
+        } else {
+            1.0
+        };
         if !(local > 0.0 && local < 1.0) {
             continue;
         }
@@ -779,9 +780,7 @@ fn choose_bands(piece_count: usize) -> usize {
     if piece_count <= TARGET_PER_BAND {
         return 1;
     }
-    piece_count
-        .div_ceil(TARGET_PER_BAND)
-        .min(MAX_BANDS)
+    piece_count.div_ceil(TARGET_PER_BAND).min(MAX_BANDS)
 }
 
 fn band_index(y: f32, y0: f32, inv_h: f32, r: usize) -> usize {
@@ -811,17 +810,15 @@ fn mono_root_t(a: f64, b: f64, e0: f64, e1: f64, v: f64, rising: bool) -> f64 {
     let r1 = q / a;
     let r2 = if q != 0.0 { c / q } else { 0.0 };
     let want = if rising { 1.0 } else { -1.0 };
-    let t = if (2.0 * a * r1 + b) * want >= 0.0 { r1 } else { r2 };
+    let t = if (2.0 * a * r1 + b) * want >= 0.0 {
+        r1
+    } else {
+        r2
+    };
     t.clamp(0.0, 1.0)
 }
 
-fn band_winding_area(
-    pieces: &[[f32; 6]],
-    bucket: &[usize],
-    x0: f64,
-    b0: f64,
-    b1: f64,
-) -> f64 {
+fn band_winding_area(pieces: &[[f32; 6]], bucket: &[usize], x0: f64, b0: f64, b1: f64) -> f64 {
     let mut area = 0.0f64;
     for &k in bucket {
         let p = &pieces[k];
@@ -889,11 +886,7 @@ fn band_pieces(pieces: &[[f32; 6]], curve_out: &mut Vec<f32>, row_out: &mut Vec<
             .min(f64::from(p[4]));
     }
     let band_h = if r > 1 { (y1 - y0) / r as f32 } else { y1 - y0 };
-    let header_band_h = if r > 1 {
-        1.0 / inv_h
-    } else {
-        band_h
-    };
+    let header_band_h = if r > 1 { 1.0 / inv_h } else { band_h };
     let row_base = (row_out.len() / 8) as u32;
     let x_max = |p: &[f32; 6]| p[0].max(p[2]).max(p[4]);
     let x_min = |p: &[f32; 6]| p[0].min(p[2]).min(p[4]);
@@ -911,9 +904,7 @@ fn band_pieces(pieces: &[[f32; 6]], curve_out: &mut Vec<f32>, row_out: &mut Vec<
         for &k in bucket.iter() {
             let p = &pieces[k];
             if has_y_span(p) {
-                curve_out.extend_from_slice(&[
-                    p[0], p[1], p[2], p[3], p[4], p[5], 0.0, 0.0,
-                ]);
+                curve_out.extend_from_slice(&[p[0], p[1], p[2], p[3], p[4], p[5], 0.0, 0.0]);
                 count += 1;
             }
         }
@@ -931,8 +922,7 @@ fn band_pieces(pieces: &[[f32; 6]], curve_out: &mut Vec<f32>, row_out: &mut Vec<
             f64::from(y0) + b as f64 * f64::from(band_h),
             f64::from(y0) + (b + 1) as f64 * f64::from(band_h),
         );
-        let density = area
-            / (f64::from(header_band_h) * f64::from(bx_max - bx_min)).max(1.0e-30);
+        let density = area / (f64::from(header_band_h) * f64::from(bx_max - bx_min)).max(1.0e-30);
         row_out.extend_from_slice(&[
             start,
             count,

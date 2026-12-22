@@ -6,7 +6,8 @@ use torcular_display::Viewport;
 fn corpus(name: &str) -> Option<PathBuf> {
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let candidates = [
-        base.join("../../../refs/engines/pdf.js/test/pdfs").join(name),
+        base.join("../../../refs/engines/pdf.js/test/pdfs")
+            .join(name),
         base.join("../torcular-content/tests/fixtures").join(name),
     ];
     candidates.into_iter().find(|path| path.exists())
@@ -73,10 +74,13 @@ fn ssim(a: &[f32], b: &[f32], width: usize, height: usize) -> f64 {
         }
         out
     };
-    let square = |plane: &[f32]| plane.iter().map(|value| value * value).collect::<Vec<f32>>();
-    let product = |x: &[f32], y: &[f32]| {
-        x.iter().zip(y).map(|(a, b)| a * b).collect::<Vec<f32>>()
+    let square = |plane: &[f32]| {
+        plane
+            .iter()
+            .map(|value| value * value)
+            .collect::<Vec<f32>>()
     };
+    let product = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(a, b)| a * b).collect::<Vec<f32>>();
     let mu_a = blur(a);
     let mu_b = blur(b);
     let var_a = blur(&square(a));
@@ -130,11 +134,19 @@ fn corpus_ssim() {
             eprintln!("{name}: missing");
             continue;
         };
-        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
         let file = torcular_syntax::PdfFile::from_bytes(bytes);
-        let Ok(document) = file.document() else { continue };
-        let Ok(info) = torcular_content::document_info(&document) else { continue };
-        let Some(page) = info.pages.first().cloned() else { continue };
+        let Ok(document) = file.document() else {
+            continue;
+        };
+        let Ok(info) = torcular_content::document_info(&document) else {
+            continue;
+        };
+        let Some(page) = info.pages.first().cloned() else {
+            continue;
+        };
         let search = torcular_content::FontSearch::default();
         let mut interpreter = torcular_content::Interpreter::for_page_with_search(
             &document,
@@ -151,9 +163,14 @@ fn corpus_ssim() {
         }
         let (_, list) = interpreter.finish_page();
         let viewport = Viewport::from_page_box(&page.page_box, 72.0);
-        let (w, h) = (viewport.pixel_width() as usize, viewport.pixel_height() as usize);
+        let (w, h) = (
+            viewport.pixel_width() as usize,
+            viewport.pixel_height() as usize,
+        );
         let frame = gpu.render(&list, w as u32, h as u32, viewport.transform());
-        let Ok(pixmap) = torcular_render::render(&list, &viewport) else { continue };
+        let Ok(pixmap) = torcular_render::render(&list, &viewport) else {
+            continue;
+        };
         let page_start = Instant::now();
         let score = ssim(&luma(&frame.rgba), &luma(pixmap.data()), w, h);
         eprintln!(
@@ -183,7 +200,10 @@ fn corpus_ssim() {
     // The 0.995 exit gate is not met yet; the floor catches regressions while
     // the table shows where the remaining gaps are.
     if only.is_none() {
-        assert!(measured >= 14, "expected at least 14 pages, measured {measured}");
+        assert!(
+            measured >= 14,
+            "expected at least 14 pages, measured {measured}"
+        );
     }
     assert!(min.0 >= 0.70, "page {} dropped to {:.4}", min.1, min.0);
 }

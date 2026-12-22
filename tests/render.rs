@@ -11,7 +11,9 @@ fn luma_from_rgba(rgba: &[u8], width: usize, height: usize) -> Vec<f32> {
     for index in 0..width * height {
         let offset = index * 4;
         let alpha = u32::from(rgba[offset + 3]);
-        let value = (u32::from(rgba[offset]) + u32::from(rgba[offset + 1]) + u32::from(rgba[offset + 2])) / 3;
+        let value =
+            (u32::from(rgba[offset]) + u32::from(rgba[offset + 1]) + u32::from(rgba[offset + 2]))
+                / 3;
         out.push(((value * alpha + 255 * (255 - alpha)) / 255) as f32);
     }
     out
@@ -99,7 +101,10 @@ fn gpu_render_matches_the_cpu_raster_coarsely() {
     }
     let corr = cov / (var_a.sqrt() * var_b.sqrt()).max(1.0);
     eprintln!("gpu vs cpu: mean_diff={mean_diff:.2} corr={corr:.3} size={width}x{height}");
-    assert!(mean_diff < 16.0, "coarse luma difference {mean_diff:.1}/255");
+    assert!(
+        mean_diff < 16.0,
+        "coarse luma difference {mean_diff:.1}/255"
+    );
     assert!(corr > 0.70, "coarse luma correlation {corr:.3}");
 }
 
@@ -177,7 +182,11 @@ fn gpu_image_pipeline_matches_the_cpu_raster() {
     };
     let cpu_ink = ink(&cpu_luma);
     let gpu_ink = ink(&gpu_luma);
-    eprintln!("gpu image: {} cpu ink, {} gpu ink", cpu_ink.len(), gpu_ink.len());
+    eprintln!(
+        "gpu image: {} cpu ink, {} gpu ink",
+        cpu_ink.len(),
+        gpu_ink.len()
+    );
     assert!(gpu_ink.len() > 20, "image ink found");
     let near = |points: &[(i32, i32)], targets: &[(i32, i32)]| {
         let mut hit = 0usize;
@@ -193,9 +202,17 @@ fn gpu_image_pipeline_matches_the_cpu_raster() {
     };
     let gpu_hit = near(&gpu_ink, &cpu_ink);
     let cpu_hit = near(&cpu_ink, &gpu_ink);
-    assert!(gpu_hit > 0.95, "only {:.0}% of GPU image ink near CPU ink", gpu_hit * 100.0);
+    assert!(
+        gpu_hit > 0.95,
+        "only {:.0}% of GPU image ink near CPU ink",
+        gpu_hit * 100.0
+    );
     // Without MSAA the GPU leaves antialiased edge pixels lighter than the
     // CPU's, so a few CPU ink pixels have no neighbour; the GPU must never
     // invent ink away from the CPU's.
-    assert!(cpu_hit > 0.8, "only {:.0}% of CPU image ink near GPU ink", cpu_hit * 100.0);
+    assert!(
+        cpu_hit > 0.8,
+        "only {:.0}% of CPU image ink near GPU ink",
+        cpu_hit * 100.0
+    );
 }

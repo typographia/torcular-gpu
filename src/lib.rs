@@ -209,9 +209,7 @@ fn glyph_shifts(snaps: &[GlyphSnap], transform: Affine) -> Vec<(f32, f32)> {
     }
     let device: Vec<(f32, f32)> = snaps
         .iter()
-        .map(|snap| {
-            transform.map(snap.origin.x as f32 / 1.0e6, snap.origin.y as f32 / 1.0e6)
-        })
+        .map(|snap| transform.map(snap.origin.x as f32 / 1.0e6, snap.origin.y as f32 / 1.0e6))
         .collect();
     let mut snapped: Vec<(i32, i32)> = device
         .iter()
@@ -697,10 +695,7 @@ impl GpuRenderer {
                     let max_x = d0.0.max(d1.0).max(d2.0).max(d3.0);
                     let min_y = d0.1.min(d1.1).min(d2.1).min(d3.1);
                     let max_y = d0.1.max(d1.1).max(d2.1).max(d3.1);
-                    let stencil = (image.image_mask
-                        && aligned
-                        && max_x > min_x
-                        && max_y > min_y)
+                    let stencil = (image.image_mask && aligned && max_x > min_x && max_y > min_y)
                         .then(|| {
                             let left = min_x.floor();
                             let top = min_y.floor();
@@ -720,13 +715,7 @@ impl GpuRenderer {
                             // pdfium stretches into the integer outer rect
                             // with no phase: destination pixel d samples
                             // [d*scale, (d+1)*scale) of the source.
-                            let data = resample_area(
-                                &premultiplied,
-                                tex_width,
-                                tex_height,
-                                dw,
-                                dh,
-                            );
+                            let data = resample_area(&premultiplied, tex_width, tex_height, dw, dh);
                             (self.upload_premultiplied(&data, dw, dh), left, top, dw, dh)
                         });
                     let texture = match &stencil {
@@ -754,31 +743,31 @@ impl GpuRenderer {
                         [place(d0), place(d1), place(d2), place(d3)]
                     } else {
                         match exact {
-                        Some((dw, dh)) => {
-                            let min_x = d0.0.min(d1.0).min(d2.0).min(d3.0);
-                            let max_x = d0.0.max(d1.0).max(d2.0).max(d3.0);
-                            let min_y = d0.1.min(d1.1).min(d2.1).min(d3.1);
-                            let max_y = d0.1.max(d1.1).max(d2.1).max(d3.1);
-                            let left = min_x.round();
-                            let top = min_y.round();
-                            // Keep each corner's side so the texture keeps its
-                            // orientation.
-                            let place = |corner: (f32, f32)| {
-                                let x = if (corner.0 - min_x) <= (max_x - corner.0) {
-                                    left
-                                } else {
-                                    left + dw as f32
+                            Some((dw, dh)) => {
+                                let min_x = d0.0.min(d1.0).min(d2.0).min(d3.0);
+                                let max_x = d0.0.max(d1.0).max(d2.0).max(d3.0);
+                                let min_y = d0.1.min(d1.1).min(d2.1).min(d3.1);
+                                let max_y = d0.1.max(d1.1).max(d2.1).max(d3.1);
+                                let left = min_x.round();
+                                let top = min_y.round();
+                                // Keep each corner's side so the texture keeps its
+                                // orientation.
+                                let place = |corner: (f32, f32)| {
+                                    let x = if (corner.0 - min_x) <= (max_x - corner.0) {
+                                        left
+                                    } else {
+                                        left + dw as f32
+                                    };
+                                    let y = if (corner.1 - min_y) <= (max_y - corner.1) {
+                                        top
+                                    } else {
+                                        top + dh as f32
+                                    };
+                                    ndc(x, y, width, height)
                                 };
-                                let y = if (corner.1 - min_y) <= (max_y - corner.1) {
-                                    top
-                                } else {
-                                    top + dh as f32
-                                };
-                                ndc(x, y, width, height)
-                            };
-                            [place(d0), place(d1), place(d2), place(d3)]
-                        }
-                        None => *corners,
+                                [place(d0), place(d1), place(d2), place(d3)]
+                            }
+                            None => *corners,
                         }
                     };
                     let sampler = if image.image_mask {
@@ -914,9 +903,9 @@ impl GpuRenderer {
                     let sy = top.max(0.0) as u32;
                     let sw = dw.min(width.saturating_sub(sx)).max(1);
                     let sh = dh.min(height.saturating_sub(sy)).max(1);
-                    let mut encoder = self.device.create_command_encoder(
-                        &wgpu::CommandEncoderDescriptor { label: None },
-                    );
+                    let mut encoder = self
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
                     encoder.copy_texture_to_texture(
                         wgpu::TexelCopyTextureInfo {
                             texture: &page,
@@ -1184,9 +1173,10 @@ impl GpuRenderer {
     }
 
     fn draw(&self, target: &wgpu::Texture, prepared: &[Prepared], clear: Clear) {
-        if prepared.iter().any(|item| {
-            matches!(item, Prepared::Blend { .. } | Prepared::Knockout { .. })
-        }) {
+        if prepared
+            .iter()
+            .any(|item| matches!(item, Prepared::Blend { .. } | Prepared::Knockout { .. }))
+        {
             self.draw_segmented(target, prepared, clear);
         } else {
             self.draw_simple(target, prepared, clear);
@@ -1318,7 +1308,12 @@ impl GpuRenderer {
             ndc(0.0, 0.0, size.width, size.height),
             ndc(size.width as f32, 0.0, size.width, size.height),
             ndc(0.0, size.height as f32, size.width, size.height),
-            ndc(size.width as f32, size.height as f32, size.width, size.height),
+            ndc(
+                size.width as f32,
+                size.height as f32,
+                size.width,
+                size.height,
+            ),
         ];
         let uvs = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
         let order = [0usize, 1, 2, 2, 1, 3];
@@ -1588,20 +1583,21 @@ impl GpuRenderer {
                     } => {
                         let texture_view =
                             texture.create_view(&wgpu::TextureViewDescriptor::default());
-                        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("torcular-gpu-texture"),
-                            layout: &self.texture_layout,
-                            entries: &[
-                                wgpu::BindGroupEntry {
-                                    binding: 0,
-                                    resource: wgpu::BindingResource::TextureView(&texture_view),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 1,
-                                    resource: wgpu::BindingResource::Sampler(sampler),
-                                },
-                            ],
-                        });
+                        let bind_group =
+                            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("torcular-gpu-texture"),
+                                layout: &self.texture_layout,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: wgpu::BindingResource::TextureView(&texture_view),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: wgpu::BindingResource::Sampler(sampler),
+                                    },
+                                ],
+                            });
                         let order = [0usize, 1, 2, 2, 1, 3];
                         let tint = *tint;
                         let vertices: Vec<TextureVertex> = order
@@ -1650,24 +1646,29 @@ impl GpuRenderer {
                                     },
                                     wgpu::BindGroupEntry {
                                         binding: 1,
-                                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                                        resource: wgpu::BindingResource::Sampler(
+                                            &self.linear_sampler,
+                                        ),
                                     },
                                 ],
                             });
-                        let mask_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("torcular-gpu-mask"),
-                            layout: &self.texture_layout,
-                            entries: &[
-                                wgpu::BindGroupEntry {
-                                    binding: 0,
-                                    resource: wgpu::BindingResource::TextureView(&mask_view),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 1,
-                                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                                },
-                            ],
-                        });
+                        let mask_group =
+                            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("torcular-gpu-mask"),
+                                layout: &self.texture_layout,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: wgpu::BindingResource::TextureView(&mask_view),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: wgpu::BindingResource::Sampler(
+                                            &self.linear_sampler,
+                                        ),
+                                    },
+                                ],
+                            });
                         let w = target.size().width as f32;
                         let h = target.size().height as f32;
                         let corners = [
@@ -1695,7 +1696,11 @@ impl GpuRenderer {
                         });
                         self.queue
                             .write_buffer(&buffer, 0, bytemuck::cast_slice(&vertices));
-                        pass.set_pipeline(if loading { &self.masked_single } else { &self.masked });
+                        pass.set_pipeline(if loading {
+                            &self.masked_single
+                        } else {
+                            &self.masked
+                        });
                         pass.set_bind_group(0, &content_group, &[]);
                         pass.set_bind_group(1, &mask_group, &[]);
                         pass.set_vertex_buffer(0, buffer.slice(..));
@@ -1898,10 +1903,7 @@ fn blend_code(mode: BlendMode) -> u32 {
 
 /// Device pixel to normalised device coordinates.
 fn ndc(x: f32, y: f32, width: u32, height: u32) -> [f32; 2] {
-    [
-        x / width as f32 * 2.0 - 1.0,
-        1.0 - y / height as f32 * 2.0,
-    ]
+    [x / width as f32 * 2.0 - 1.0, 1.0 - y / height as f32 * 2.0]
 }
 
 /// Antialiasing sample count for every offscreen pass.
@@ -2216,8 +2218,11 @@ impl Collector {
             return;
         }
         let vertices = std::mem::take(&mut self.pending);
-        self.cmds
-            .push(Cmd::Solid(vertices, self.pending_scissor, self.pending_blend));
+        self.cmds.push(Cmd::Solid(
+            vertices,
+            self.pending_scissor,
+            self.pending_blend,
+        ));
     }
 
     fn push_triangle(&mut self, a: (f32, f32), b: (f32, f32), c: (f32, f32), colour: [f32; 4]) {
@@ -2454,7 +2459,8 @@ impl Collector {
                         // /Interpolate is set; magnification follows it.
                         minify: {
                             let device_width = m[0].abs() * image.width as f32 * self.transform.sx;
-                            let device_height = m[3].abs() * image.height as f32 * self.transform.sy;
+                            let device_height =
+                                m[3].abs() * image.height as f32 * self.transform.sy;
                             let minified = device_width < image.width as f32
                                 || device_height < image.height as f32;
                             // pdfium pre-downsamples large scans at decode time
@@ -2474,7 +2480,9 @@ impl Collector {
                     ..
                 } => {
                     if *blend != BlendMode::Normal {
-                        self.warn("tiling-pattern blend modes other than Normal are painted as Normal");
+                        self.warn(
+                            "tiling-pattern blend modes other than Normal are painted as Normal",
+                        );
                     }
                     self.flush();
                     let scissor = self.scissor;
@@ -2543,7 +2551,11 @@ impl Collector {
                     // initial backdrop; with an isolated buffer that means
                     // each child replaces the previous one where it covers.
                     let children = if *knockout {
-                        Some(ops.iter().map(|op| build(std::slice::from_ref(op))).collect())
+                        Some(
+                            ops.iter()
+                                .map(|op| build(std::slice::from_ref(op)))
+                                .collect(),
+                        )
                     } else {
                         None
                     };
@@ -2634,7 +2646,9 @@ impl Collector {
                     ..
                 } => {
                     if *blend != BlendMode::Normal {
-                        self.warn("stencil-mask blend modes other than Normal are painted as Normal");
+                        self.warn(
+                            "stencil-mask blend modes other than Normal are painted as Normal",
+                        );
                     }
                     let mut content = Collector {
                         width: self.width,
@@ -2833,10 +2847,9 @@ impl Collector {
         // pdfium's AdjustGlyphSpace puts a glyph origin on the device grid;
         // round it the same way so the tessellated outline sits on the pixels
         // the CPU rasteriser would use.
-        let (dx, dy) = self.transform.map(
-            origin.x as f32 / 1.0e6,
-            origin.y as f32 / 1.0e6,
-        );
+        let (dx, dy) = self
+            .transform
+            .map(origin.x as f32 / 1.0e6, origin.y as f32 / 1.0e6);
         if let Some(inverse) = self.transform.invert() {
             let (rx, ry) = (dx.round(), dy.round());
             let (px, py) = inverse.map(rx, ry);
@@ -2918,7 +2931,10 @@ impl Collector {
                         // FreeType's bitmap_top measures upward from the
                         // baseline, so it subtracts in device space; the CPU
                         // rounds the origin instead of flooring it.
-                        device: [px.floor() + bitmap.left as f32, py.round() - bitmap.top as f32],
+                        device: [
+                            px.floor() + bitmap.left as f32,
+                            py.round() - bitmap.top as f32,
+                        ],
                         tint: premultiply(colour),
                         blend: self.current_blend,
                         scissor,
@@ -3089,7 +3105,12 @@ fn halve(rgba: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
 }
 
 /// Halves a premultiplied image until both sides fit the device limit.
-fn shrink_to_fit(mut rgba: Vec<u8>, mut width: u32, mut height: u32, max: u32) -> (Vec<u8>, u32, u32) {
+fn shrink_to_fit(
+    mut rgba: Vec<u8>,
+    mut width: u32,
+    mut height: u32,
+    max: u32,
+) -> (Vec<u8>, u32, u32) {
     while width > max || height > max {
         let next_width = (width / 2).max(1);
         let next_height = (height / 2).max(1);
@@ -3251,11 +3272,7 @@ fn eval_shading(shading: &ShadingData, x: f32, y: f32) -> [f32; 4] {
             let t = (0..count)
                 .map(|index| roots[index])
                 .find(|t| *t >= 0.0 && *t <= 1.0)
-                .or_else(|| {
-                    (0..count)
-                        .map(|index| roots[index])
-                        .find(|t| *t >= 0.0)
-                });
+                .or_else(|| (0..count).map(|index| roots[index]).find(|t| *t >= 0.0));
             let Some(t) = t else {
                 return background;
             };
@@ -3419,14 +3436,22 @@ fn mask_alpha(mask: &ImageData, width: u32, height: u32, invert: bool) -> Option
     if mw == 0 || mh == 0 || mask.data.is_empty() {
         return None;
     }
-    let max = if mask.bits_per_component == 1 { 1.0 } else { 255.0 };
+    let max = if mask.bits_per_component == 1 {
+        1.0
+    } else {
+        255.0
+    };
     let sample = |x: usize, y: usize| -> u8 {
         let raw = match mask.bits_per_component {
             8 => f32::from(mask.data.get(y * mw + x).copied().unwrap_or(0)),
             1 => {
                 let bit = y * mw + x;
                 let byte = mask.data.get(bit / 8).copied().unwrap_or(0);
-                if byte & (0x80 >> (bit % 8)) != 0 { 1.0 } else { 0.0 }
+                if byte & (0x80 >> (bit % 8)) != 0 {
+                    1.0
+                } else {
+                    0.0
+                }
             }
             _ => 0.0,
         };
@@ -3634,7 +3659,11 @@ fn samples_to_rgba(image: &ImageData) -> Option<Vec<u8>> {
         for component in 0..components {
             samples[component] = decode(raw_sample(pixel * components + component), component);
         }
-        let alpha = if keyed(&samples[..components]) { 0 } else { 255 };
+        let alpha = if keyed(&samples[..components]) {
+            0
+        } else {
+            255
+        };
         let byte = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
         match image.color_space {
             ImageColorSpace::Gray => {
@@ -3642,7 +3671,12 @@ fn samples_to_rgba(image: &ImageData) -> Option<Vec<u8>> {
                 out.extend_from_slice(&[value, value, value, alpha]);
             }
             ImageColorSpace::Rgb => {
-                out.extend_from_slice(&[byte(samples[0]), byte(samples[1]), byte(samples[2]), alpha]);
+                out.extend_from_slice(&[
+                    byte(samples[0]),
+                    byte(samples[1]),
+                    byte(samples[2]),
+                    alpha,
+                ]);
             }
             ImageColorSpace::Cmyk => {
                 let rgb = torcular_display::cmyk::to_rgb(
@@ -3695,7 +3729,11 @@ fn dashed_path(segments: &[PathSegment], dash: &[f32], offset: f32) -> LyonPath 
             let mut left = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
             while left > f32::EPSILON {
                 let take = left.min(remaining.max(0.0));
-                let t = if left > f32::EPSILON { take / left } else { 0.0 };
+                let t = if left > f32::EPSILON {
+                    take / left
+                } else {
+                    0.0
+                };
                 let x2 = x0 + (x1 - x0) * t;
                 let y2 = y0 + (y1 - y0) * t;
                 if on && take > 0.0 {

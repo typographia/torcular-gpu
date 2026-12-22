@@ -6,6 +6,9 @@
 //! GpuFrame::warnings instead of being dropped silently; the CPU backend stays
 //! the canonical rasteriser (T7).
 
+#[cfg(feature = "windfoil")]
+pub mod windfoil;
+
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};

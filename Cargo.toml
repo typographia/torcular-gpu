@@ -21,7 +21,7 @@ lyon = "1.0"
 bytemuck = { version = "1", features = ["derive"] }
 skrifa = "0.45"
 jpeg-decoder = "0.3"
-hayro-jpeg2000 = { git = "https://github.com/typographia/hayro.git", rev = "67886ea2b5c45c2fafc372d35f9b21e9628e47fc", default-features = false, features = ["std"] }
+hayro-jpeg2000 = { git = "https://github.com/typographia/hayro.git", rev = "24eeae0f11827fb10991b1d144a35f6f767c49c9", default-features = false, features = ["std"] }
 rustc-hash = "2.1"
 
 [dev-dependencies]

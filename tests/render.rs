@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
-use torcular_display::Viewport;
+use torcular_display::{BlendMode, DisplayList, DrawOp, PathSegment, Viewport};
+use torcular_layout::{Point, Rect};
 
 fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/a11y_160f.pdf")
@@ -215,4 +216,66 @@ fn gpu_image_pipeline_matches_the_cpu_raster() {
         "only {:.0}% of CPU image ink near GPU ink",
         cpu_hit * 100.0
     );
+}
+
+#[test]
+fn gpu_snaps_unstroked_subpixel_fill_rectangles_like_cpu() {
+    let Some(gpu) = torcular_gpu::GpuRenderer::new() else {
+        eprintln!("no wgpu adapter available; skipping the rectangle snapping comparison");
+        return;
+    };
+    let viewport = Viewport::from_page_box(&torcular_layout::PageBox::default(), 72.0);
+    let (width, height) = (viewport.pixel_width(), viewport.pixel_height());
+    let point = |x: f64, y: f64| Point {
+        x: (x * 1_000_000.0) as i64,
+        y: (y * 1_000_000.0) as i64,
+    };
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        let segments = vec![
+            PathSegment::MoveTo(point(x0, y0)),
+            PathSegment::LineTo(point(x1, y0)),
+            PathSegment::LineTo(point(x1, y1)),
+            PathSegment::LineTo(point(x0, y1)),
+            PathSegment::Close,
+        ];
+        let bbox = Rect {
+            left: (x0 * 1_000_000.0) as i64,
+            bottom: (y0 * 1_000_000.0) as i64,
+            right: (x1 * 1_000_000.0) as i64,
+            top: (y1 * 1_000_000.0) as i64,
+        };
+        DisplayList {
+            ops: vec![DrawOp::Path {
+                segments,
+                bbox,
+                fill: Some([0.0, 0.0, 0.0, 1.0]),
+                stroke: None,
+                width: 0.0,
+                stroke_style: None,
+                even_odd: false,
+                glyph: None,
+                rect_aa: false,
+                blend: BlendMode::Normal,
+            }],
+        }
+    };
+    for (x0, y0, x1, y1) in [
+        (100.0, 100.0, 200.0, 100.1),
+        (100.0, 100.0, 100.1, 200.0),
+        (100.25, 100.25, 100.75, 100.75),
+    ] {
+        let list = rect(x0, y0, x1, y1);
+        let frame = gpu.render(&list, width, height, viewport.transform());
+        let cpu = torcular_render::render(&list, &viewport).expect("cpu render");
+        let mut max_diff = 0u8;
+        for (gpu_pixel, cpu_pixel) in frame.rgba.chunks_exact(4).zip(cpu.data().chunks_exact(4)) {
+            for channel in 0..3 {
+                max_diff = max_diff.max(gpu_pixel[channel].abs_diff(cpu_pixel[channel]));
+            }
+        }
+        assert!(
+            max_diff <= 1,
+            "snapped rectangle ({x0},{y0})-({x1},{y1}) differs by {max_diff}"
+        );
+    }
 }

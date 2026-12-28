@@ -2354,6 +2354,7 @@ impl Collector {
                     stroke_style,
                     even_odd,
                     glyph,
+                    rect_aa,
                     blend,
                     ..
                 } => {
@@ -2385,6 +2386,14 @@ impl Collector {
                         ),
                     }
                     if let Some(colour) = fill {
+                        if stroke.is_none() && !*rect_aa {
+                            if let Some((left, top, right, bottom)) =
+                                snapped_fill_rect(segments, self.transform)
+                            {
+                                self.fill_device_rect(left, top, right, bottom, *colour);
+                                continue;
+                            }
+                        }
                         self.fill_path(segments, *colour, *even_odd);
                     }
                     if let Some(colour) = stroke {
@@ -2752,6 +2761,27 @@ impl Collector {
             return None;
         }
         Some([left, top, right - left, bottom - top])
+    }
+
+    fn fill_device_rect(&mut self, left: f32, top: f32, right: f32, bottom: f32, colour: [f32; 4]) {
+        if right <= left || bottom <= top {
+            return;
+        }
+        if !self.pending.is_empty() && self.current_blend != self.pending_blend {
+            self.flush();
+        }
+        if self.pending.is_empty() {
+            self.pending_scissor = self.scissor;
+            self.pending_blend = self.current_blend;
+        }
+        let corners = [(left, top), (right, top), (left, bottom), (right, bottom)];
+        for index in [0usize, 1, 2, 2, 1, 3] {
+            let (x, y) = corners[index];
+            self.pending.push(SolidVertex {
+                position: ndc(x, y, self.width, self.height),
+                colour: premultiply(colour),
+            });
+        }
     }
 
     fn fill_path(&mut self, segments: &[PathSegment], colour: [f32; 4], even_odd: bool) {
@@ -3827,6 +3857,101 @@ fn dashed_path(segments: &[PathSegment], dash: &[f32], offset: f32) -> LyonPath 
         builder.end(false);
     }
     builder.build()
+}
+
+/// Snaps a fill-only unstroked axis-aligned rectangle to whole device pixels,
+/// porting the CPU rasteriser's pdfium `snapped_fill_rect` rule so subpixel
+/// business rules and table borders stay one crisp pixel wide.
+fn snapped_fill_rect(segments: &[PathSegment], transform: Affine) -> Option<(f32, f32, f32, f32)> {
+    let device = |point: torcular_layout::Point| {
+        transform.map(point.x as f32 / 1.0e6, point.y as f32 / 1.0e6)
+    };
+    let mut corners = [(0.0f32, 0.0f32); 5];
+    let mut corner_count = 0usize;
+    let mut closed = false;
+    for (index, segment) in segments.iter().enumerate() {
+        match segment {
+            PathSegment::MoveTo(point) => {
+                if index != 0 || corner_count >= corners.len() || closed {
+                    return None;
+                }
+                corners[corner_count] = device(*point);
+                corner_count += 1;
+            }
+            PathSegment::LineTo(point) => {
+                if corner_count == 0 || corner_count >= corners.len() || closed {
+                    return None;
+                }
+                corners[corner_count] = device(*point);
+                corner_count += 1;
+            }
+            PathSegment::CubicTo { .. } => return None,
+            PathSegment::Close => {
+                if closed || corner_count == 0 {
+                    return None;
+                }
+                closed = true;
+            }
+        }
+    }
+    if corner_count == 5 && corners[4] == corners[0] {
+        corner_count = 4;
+    }
+    if corner_count != 4 {
+        return None;
+    }
+    for index in 0..4 {
+        let (ax, ay) = corners[index];
+        let (bx, by) = corners[(index + 1) % 4];
+        if ax != bx && ay != by {
+            return None;
+        }
+    }
+    if corners[0] == corners[2] || corners[1] == corners[3] {
+        return None;
+    }
+    let x0 = corners[0].0.min(corners[2].0);
+    let x1 = corners[0].0.max(corners[2].0);
+    let y0 = corners[0].1.min(corners[2].1);
+    let y1 = corners[0].1.max(corners[2].1);
+    if !(x0.is_finite() && x1.is_finite() && y0.is_finite() && y1.is_finite()) {
+        return None;
+    }
+    let mut left = x0.floor();
+    let mut right = x1.ceil();
+    let mut top = y0.floor();
+    let mut bottom = y1.ceil();
+    let width = (x1 - x0).ceil().max(1.0);
+    let height = (y1 - y0).ceil().max(1.0);
+    if right - left < width {
+        right = left + width;
+    }
+    if bottom - top < height {
+        bottom = top + height;
+    }
+    if right - left >= width + 1.0 {
+        if x0 - left > right - x1 {
+            left += 1.0;
+        } else {
+            right -= 1.0;
+        }
+    }
+    if bottom - top >= height + 1.0 {
+        if y0 - top > bottom - y1 {
+            top += 1.0;
+        } else {
+            bottom -= 1.0;
+        }
+    }
+    if [left, top, right, bottom]
+        .iter()
+        .any(|value| !value.is_finite())
+        || right <= left
+        || bottom <= top
+    {
+        return None;
+    }
+    Some((left, top, right, bottom))
 }
 
 fn lyon_path(segments: &[PathSegment]) -> Option<LyonPath> {

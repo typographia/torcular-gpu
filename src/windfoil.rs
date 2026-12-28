@@ -6,16 +6,12 @@
 //! attributes, so the shader needs neither storage buffers nor compute and
 //! stays within Firefox's WebGPU default limits (2D texture <= 8192).
 
-use std::cmp::Ordering;
-
 use bytemuck::{Pod, Zeroable};
-use torcular_display::{Affine, DisplayList, DrawOp, PathSegment};
+use torcular_display::{Affine, DisplayList};
 
+use crate::windfoil_scene::scene_from_display_list;
 use crate::GpuFrame;
 
-const BAND_SORT_MIN: usize = 4;
-const TARGET_PER_BAND: usize = 10;
-const MAX_BANDS: usize = 64;
 const MAX_TEXTURE_SIDE: u32 = 4096;
 
 #[repr(C)]
@@ -24,22 +20,6 @@ struct Uniforms {
     res: [f32; 2],
     curves_w: u32,
     rows_w: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-struct Instance {
-    bbox: [f32; 4],
-    color: [f32; 4],
-    band: [f32; 4],
-    flags: [f32; 4],
-}
-
-struct Header {
-    row_base: u32,
-    band_count: u32,
-    band_h: f32,
-    inv_h: f32,
 }
 
 pub struct WindfoilRenderer {
@@ -120,7 +100,7 @@ impl WindfoilRenderer {
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Instance>() as wgpu::BufferAddress,
+                    array_stride: (16 * std::mem::size_of::<f32>()) as wgpu::BufferAddress,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &[
                         wgpu::VertexAttribute {
@@ -193,90 +173,20 @@ impl WindfoilRenderer {
         height: u32,
         transform: Affine,
     ) -> GpuFrame {
-        let mut warnings = Vec::new();
-        let mut curves: Vec<f32> = Vec::new();
-        let mut rows: Vec<u32> = Vec::new();
-        let mut instances: Vec<Instance> = Vec::new();
         if width == 0 || height == 0 {
             return GpuFrame {
                 width,
                 height,
                 rgba: Vec::new(),
-                warnings,
+                warnings: Vec::new(),
             };
         }
-        for op in &list.ops {
-            match op {
-                DrawOp::Path {
-                    segments,
-                    fill: Some(fill),
-                    stroke: None,
-                    even_odd,
-                    blend,
-                    ..
-                } if *blend == torcular_display::BlendMode::Normal => {
-                    self.push_shape(
-                        path_pieces(segments, transform),
-                        *fill,
-                        *even_odd,
-                        &mut curves,
-                        &mut rows,
-                        &mut instances,
-                    );
-                }
-                DrawOp::GlyphPath {
-                    outline,
-                    fill: Some(fill),
-                    blend,
-                    glyph,
-                    ..
-                } if *blend == torcular_display::BlendMode::Normal => {
-                    let origin = glyph.origin;
-                    let segments: Vec<PathSegment> = outline
-                        .segments
-                        .iter()
-                        .map(|segment| match segment {
-                            PathSegment::MoveTo(p) => PathSegment::MoveTo(to_micro(p, origin)),
-                            PathSegment::LineTo(p) => PathSegment::LineTo(to_micro(p, origin)),
-                            PathSegment::CubicTo {
-                                control1,
-                                control2,
-                                to,
-                            } => PathSegment::CubicTo {
-                                control1: to_micro(control1, origin),
-                                control2: to_micro(control2, origin),
-                                to: to_micro(to, origin),
-                            },
-                            PathSegment::Close => PathSegment::Close,
-                        })
-                        .collect();
-                    self.push_shape(
-                        path_pieces(&segments, transform),
-                        *fill,
-                        false,
-                        &mut curves,
-                        &mut rows,
-                        &mut instances,
-                    );
-                }
-                other => {
-                    let label = match other {
-                        DrawOp::Path { .. } | DrawOp::GlyphPath { .. } => {
-                            "windfoil prototype: only normal-blend filled paths"
-                        }
-                        DrawOp::Glyph { .. } => "windfoil prototype: bitmap glyphs unsupported",
-                        DrawOp::Image { .. } => "windfoil prototype: images unsupported",
-                        DrawOp::Group { .. } => "windfoil prototype: groups unsupported",
-                        DrawOp::Clip { .. } => "windfoil prototype: clips unsupported",
-                        DrawOp::SoftMask { .. } => "windfoil prototype: soft masks unsupported",
-                        _ => "windfoil prototype: unsupported draw op",
-                    };
-                    if !warnings.iter().any(|existing| existing == label) {
-                        warnings.push(label.to_string());
-                    }
-                }
-            }
-        }
+        let scene = scene_from_display_list(list, transform);
+        let warnings = scene.warnings;
+        let curves = scene.curves;
+        let rows = scene.rows;
+        let instances = scene.instances;
+        let instance_count = (instances.len() / 16) as u32;
 
         let target = self.create_target(width, height);
         if instances.is_empty() {
@@ -330,7 +240,7 @@ impl WindfoilRenderer {
 
         let instance_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("torcular-gpu-windfoil-instances"),
-            size: (instances.len() * std::mem::size_of::<Instance>()) as u64,
+            size: (instances.len() * std::mem::size_of::<f32>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -385,7 +295,7 @@ impl WindfoilRenderer {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
             pass.set_vertex_buffer(0, instance_buffer.slice(..));
-            pass.draw(0..4, 0..instances.len() as u32);
+            pass.draw(0..4, 0..instance_count);
         }
         self.queue.submit(Some(encoder.finish()));
         let rgba = self.readback(&target, width, height);
@@ -395,51 +305,6 @@ impl WindfoilRenderer {
             rgba,
             warnings,
         }
-    }
-
-    fn push_shape(
-        &self,
-        pieces: Vec<[f32; 6]>,
-        fill: [f32; 4],
-        even_odd: bool,
-        curves: &mut Vec<f32>,
-        rows: &mut Vec<u32>,
-        instances: &mut Vec<Instance>,
-    ) {
-        if pieces.is_empty() {
-            return;
-        }
-        let header = band_pieces(&pieces, curves, rows);
-        let y0 = pieces
-            .iter()
-            .map(|p| p[1].min(p[3]).min(p[5]))
-            .fold(f32::INFINITY, f32::min);
-        let y1 = pieces
-            .iter()
-            .map(|p| p[1].max(p[3]).max(p[5]))
-            .fold(f32::NEG_INFINITY, f32::max);
-        let x0 = pieces
-            .iter()
-            .map(|p| p[0].min(p[2]).min(p[4]))
-            .fold(f32::INFINITY, f32::min);
-        let x1 = pieces
-            .iter()
-            .map(|p| p[0].max(p[2]).max(p[4]))
-            .fold(f32::NEG_INFINITY, f32::max);
-        if !(y1 > y0) || !(x1 > x0) {
-            return;
-        }
-        instances.push(Instance {
-            bbox: [x0, y0, x1, y1],
-            color: fill,
-            band: [
-                header.row_base as f32,
-                header.band_count as f32,
-                header.band_h,
-                header.inv_h,
-            ],
-            flags: [if even_odd { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
-        });
     }
 
     fn make_texture(
@@ -592,354 +457,6 @@ fn texture_dims(texels: u32) -> (u32, u32) {
     let width = texels.min(MAX_TEXTURE_SIDE).max(1);
     let height = texels.div_ceil(width).max(1);
     (width, height)
-}
-
-fn to_micro(
-    point: &torcular_display::ClipPoint,
-    origin: torcular_layout::Point,
-) -> torcular_layout::Point {
-    torcular_layout::Point {
-        x: origin.x + (f64::from(point.x) * 1.0e6).round() as i64,
-        y: origin.y + (f64::from(point.y) * 1.0e6).round() as i64,
-    }
-}
-
-fn path_pieces(segments: &[PathSegment], transform: Affine) -> Vec<[f32; 6]> {
-    let map_point = |p: torcular_layout::Point| -> (f32, f32) {
-        transform.map(p.x as f32 / 1.0e6, p.y as f32 / 1.0e6)
-    };
-    let mut pieces = Vec::new();
-    let mut current: Option<(f32, f32)> = None;
-    let mut start: Option<(f32, f32)> = None;
-    let mut open = false;
-    let close_contour = |current: &mut Option<(f32, f32)>,
-                         start: Option<(f32, f32)>,
-                         open: &mut bool,
-                         pieces: &mut Vec<[f32; 6]>| {
-        if *open {
-            if let (Some(cur), Some(st)) = (*current, start) {
-                let dx = cur.0 - st.0;
-                let dy = cur.1 - st.1;
-                if dx * dx + dy * dy > 1.0e-12 {
-                    push_line(cur, st, pieces);
-                }
-                *current = Some(st);
-            }
-            *open = false;
-        }
-    };
-    for segment in segments {
-        match segment {
-            PathSegment::MoveTo(p) => {
-                close_contour(&mut current, start, &mut open, &mut pieces);
-                let pt = map_point(*p);
-                current = Some(pt);
-                start = Some(pt);
-                open = true;
-            }
-            PathSegment::LineTo(p) => {
-                if let Some(cur) = current {
-                    let pt = map_point(*p);
-                    push_line(cur, pt, &mut pieces);
-                    current = Some(pt);
-                    if start.is_none() {
-                        start = Some(cur);
-                        open = true;
-                    }
-                }
-            }
-            PathSegment::CubicTo {
-                control1,
-                control2,
-                to,
-            } => {
-                if let Some(cur) = current {
-                    let c1 = map_point(*control1);
-                    let c2 = map_point(*control2);
-                    let end = map_point(*to);
-                    cubic_to_quads(cur, c1, c2, end, 3, &mut pieces);
-                    current = Some(end);
-                    if start.is_none() {
-                        start = Some(cur);
-                        open = true;
-                    }
-                }
-            }
-            PathSegment::Close => {
-                close_contour(&mut current, start, &mut open, &mut pieces);
-                current = None;
-                start = None;
-            }
-        }
-    }
-    close_contour(&mut current, start, &mut open, &mut pieces);
-    pieces
-}
-
-fn push_line(p0: (f32, f32), p1: (f32, f32), pieces: &mut Vec<[f32; 6]>) {
-    let cx = (p0.0 + p1.0) * 0.5;
-    let cy = (p0.1 + p1.1) * 0.5;
-    push_monotone_pieces([p0.0, p0.1, cx, cy, p1.0, p1.1], pieces);
-}
-
-fn split_cubic(c: [[f32; 2]; 4], t: f32) -> ([[f32; 2]; 4], [[f32; 2]; 4]) {
-    let lerp = |a: [f32; 2], b: [f32; 2]| -> [f32; 2] {
-        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
-    };
-    let p01 = lerp(c[0], c[1]);
-    let p12 = lerp(c[1], c[2]);
-    let p23 = lerp(c[2], c[3]);
-    let p012 = lerp(p01, p12);
-    let p123 = lerp(p12, p23);
-    let mid = lerp(p012, p123);
-    ([c[0], p01, p012, mid], [mid, p123, p23, c[3]])
-}
-
-fn cubic_to_quads(
-    p0: (f32, f32),
-    c1: (f32, f32),
-    c2: (f32, f32),
-    p3: (f32, f32),
-    depth: u32,
-    pieces: &mut Vec<[f32; 6]>,
-) {
-    let c = [[p0.0, p0.1], [c1.0, c1.1], [c2.0, c2.1], [p3.0, p3.1]];
-    if depth == 0 {
-        let qx = (3.0 * (c[1][0] + c[2][0]) - c[0][0] - c[3][0]) * 0.25;
-        let qy = (3.0 * (c[1][1] + c[2][1]) - c[0][1] - c[3][1]) * 0.25;
-        push_monotone_pieces([c[0][0], c[0][1], qx, qy, c[3][0], c[3][1]], pieces);
-        return;
-    }
-    let (left, right) = split_cubic(c, 0.5);
-    for half in [left, right] {
-        cubic_to_quads(
-            (half[0][0], half[0][1]),
-            (half[1][0], half[1][1]),
-            (half[2][0], half[2][1]),
-            (half[3][0], half[3][1]),
-            depth - 1,
-            pieces,
-        );
-    }
-}
-
-fn extremum_t(p0: f32, p1: f32, p2: f32) -> Option<f32> {
-    let a = p0 - 2.0 * p1 + p2;
-    if a == 0.0 {
-        return None;
-    }
-    let t = (p0 - p1) / a;
-    (t > 0.0 && t < 1.0).then_some(t)
-}
-
-fn subdivide(q: [f32; 6], t: f32) -> ([f32; 6], [f32; 6]) {
-    let lerp = |a: f32, b: f32| a + (b - a) * t;
-    let x01 = lerp(q[0], q[2]);
-    let y01 = lerp(q[1], q[3]);
-    let x12 = lerp(q[2], q[4]);
-    let y12 = lerp(q[3], q[5]);
-    let xm = lerp(x01, x12);
-    let ym = lerp(y01, y12);
-    (
-        [q[0], q[1], x01, y01, xm, ym],
-        [xm, ym, x12, y12, q[4], q[5]],
-    )
-}
-
-fn push_monotone_pieces(q: [f32; 6], out: &mut Vec<[f32; 6]>) {
-    let tx = extremum_t(q[0], q[2], q[4]);
-    let ty = extremum_t(q[1], q[3], q[5]);
-    let (first, second) = match (tx, ty) {
-        (Some(a), Some(b)) => (Some(a.min(b)), Some(a.max(b))),
-        (Some(a), None) => (Some(a), None),
-        (None, Some(b)) => (Some(b), None),
-        (None, None) => (None, None),
-    };
-    let mut rest = q;
-    let mut consumed = 0.0f32;
-    for split in [first, second] {
-        let Some(t) = split else { continue };
-        let denom = 1.0 - consumed;
-        let local = if denom > 0.0 {
-            (t - consumed) / denom
-        } else {
-            1.0
-        };
-        if !(local > 0.0 && local < 1.0) {
-            continue;
-        }
-        let (left, right) = subdivide(rest, local);
-        out.push(left);
-        rest = right;
-        consumed = t;
-    }
-    out.push(rest);
-}
-
-fn choose_bands(piece_count: usize) -> usize {
-    if piece_count <= TARGET_PER_BAND {
-        return 1;
-    }
-    piece_count.div_ceil(TARGET_PER_BAND).min(MAX_BANDS)
-}
-
-fn band_index(y: f32, y0: f32, inv_h: f32, r: usize) -> usize {
-    if inv_h <= 0.0 {
-        return 0;
-    }
-    (((y - y0) * inv_h).floor() as i64).clamp(0, r as i64 - 1) as usize
-}
-
-fn mono_root_t(a: f64, b: f64, e0: f64, e1: f64, v: f64, rising: bool) -> f64 {
-    if if rising { e0 >= v } else { e0 <= v } {
-        return 0.0;
-    }
-    if if rising { e1 <= v } else { e1 >= v } {
-        return 1.0;
-    }
-    let c = e0 - v;
-    if a.abs() < 1.0e-12 * b.abs().max(1.0) {
-        return (-c / b).clamp(0.0, 1.0);
-    }
-    let disc = (b * b - 4.0 * a * c).max(0.0);
-    let mut sign = if b >= 0.0 { 1.0 } else { -1.0 };
-    if b == 0.0 {
-        sign = 1.0;
-    }
-    let q = -0.5 * (b + sign * disc.sqrt());
-    let r1 = q / a;
-    let r2 = if q != 0.0 { c / q } else { 0.0 };
-    let want = if rising { 1.0 } else { -1.0 };
-    let t = if (2.0 * a * r1 + b) * want >= 0.0 {
-        r1
-    } else {
-        r2
-    };
-    t.clamp(0.0, 1.0)
-}
-
-fn band_winding_area(pieces: &[[f32; 6]], bucket: &[usize], x0: f64, b0: f64, b1: f64) -> f64 {
-    let mut area = 0.0f64;
-    for &k in bucket {
-        let p = &pieces[k];
-        let x0p = f64::from(p[0]);
-        let y0p = f64::from(p[1]);
-        let cx = f64::from(p[2]);
-        let cy = f64::from(p[3]);
-        let x1p = f64::from(p[4]);
-        let y1p = f64::from(p[5]);
-        let lo = b0.max(y0p.min(y1p));
-        let hi = b1.min(y0p.max(y1p));
-        if hi <= lo {
-            continue;
-        }
-        let rising = y1p >= y0p;
-        let ay = y0p - 2.0 * cy + y1p;
-        let by = 2.0 * (cy - y0p);
-        let ta = mono_root_t(ay, by, y0p, y1p, if rising { lo } else { hi }, rising);
-        let tb = mono_root_t(ay, by, y0p, y1p, if rising { hi } else { lo }, rising);
-        if tb <= ta {
-            continue;
-        }
-        let ax = x0p - 2.0 * cx + x1p;
-        let bx = 2.0 * (cx - x0p);
-        let cx0 = x0p - x0;
-        let c3 = 2.0 * ax * ay;
-        let c2 = ax * by + 2.0 * bx * ay;
-        let c1 = bx * by + 2.0 * cx0 * ay;
-        let c0 = cx0 * by;
-        let f = |t: f64| -> f64 { ((c3 / 4.0 * t + c2 / 3.0) * t + c1 / 2.0) * t * t + c0 * t };
-        area += f(tb) - f(ta);
-    }
-    area
-}
-
-fn band_pieces(pieces: &[[f32; 6]], curve_out: &mut Vec<f32>, row_out: &mut Vec<u32>) -> Header {
-    let n = pieces.len();
-    let r = choose_bands(n);
-    let y0 = pieces
-        .iter()
-        .map(|p| p[1].min(p[3]).min(p[5]))
-        .fold(f32::INFINITY, f32::min);
-    let y1 = pieces
-        .iter()
-        .map(|p| p[1].max(p[3]).max(p[5]))
-        .fold(f32::NEG_INFINITY, f32::max);
-    let inv_h = if r > 1 && y1 > y0 {
-        r as f32 / (y1 - y0)
-    } else {
-        0.0
-    };
-    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); r];
-    let mut x_left = f64::INFINITY;
-    for (k, p) in pieces.iter().enumerate() {
-        let y_lo = p[1].min(p[3]).min(p[5]);
-        let y_hi = p[1].max(p[3]).max(p[5]);
-        let lo = band_index(y_lo, y0, inv_h, r);
-        let hi = band_index(y_hi, y0, inv_h, r);
-        for bucket in &mut buckets[lo..=hi] {
-            bucket.push(k);
-        }
-        x_left = x_left
-            .min(f64::from(p[0]))
-            .min(f64::from(p[2]))
-            .min(f64::from(p[4]));
-    }
-    let band_h = if r > 1 { (y1 - y0) / r as f32 } else { y1 - y0 };
-    let header_band_h = if r > 1 { 1.0 / inv_h } else { band_h };
-    let row_base = (row_out.len() / 8) as u32;
-    let x_max = |p: &[f32; 6]| p[0].max(p[2]).max(p[4]);
-    let x_min = |p: &[f32; 6]| p[0].min(p[2]).min(p[4]);
-    let has_y_span = |p: &[f32; 6]| p[1] != p[3] || p[1] != p[5];
-    for (b, bucket) in buckets.iter_mut().enumerate() {
-        if bucket.len() > BAND_SORT_MIN {
-            bucket.sort_by(|a, c| {
-                x_max(&pieces[*c])
-                    .partial_cmp(&x_max(&pieces[*a]))
-                    .unwrap_or(Ordering::Equal)
-            });
-        }
-        let start = (curve_out.len() / 8) as u32;
-        let mut count = 0u32;
-        for &k in bucket.iter() {
-            let p = &pieces[k];
-            if has_y_span(p) {
-                curve_out.extend_from_slice(&[p[0], p[1], p[2], p[3], p[4], p[5], 0.0, 0.0]);
-                count += 1;
-            }
-        }
-        let mut bx_min = 3.0e38f32;
-        let mut bx_max = -3.0e38f32;
-        for &k in bucket.iter() {
-            let p = &pieces[k];
-            bx_min = bx_min.min(x_min(p));
-            bx_max = bx_max.max(x_max(p));
-        }
-        let area = band_winding_area(
-            pieces,
-            bucket,
-            x_left,
-            f64::from(y0) + b as f64 * f64::from(band_h),
-            f64::from(y0) + (b + 1) as f64 * f64::from(band_h),
-        );
-        let density = area / (f64::from(header_band_h) * f64::from(bx_max - bx_min)).max(1.0e-30);
-        row_out.extend_from_slice(&[
-            start,
-            count,
-            (density as f32).to_bits(),
-            bx_min.to_bits(),
-            bx_max.to_bits(),
-            0,
-            0,
-            0,
-        ]);
-    }
-    Header {
-        row_base,
-        band_count: r as u32,
-        band_h: header_band_h,
-        inv_h,
-    }
 }
 
 const SHADER: &str = r#"

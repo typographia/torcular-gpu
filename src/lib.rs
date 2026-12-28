@@ -10,6 +10,8 @@
 pub mod windfoil;
 #[cfg(feature = "windfoil")]
 pub mod windfoil_glsl;
+#[cfg(feature = "windfoil")]
+pub mod windfoil_scene;
 
 use std::sync::Arc;
 

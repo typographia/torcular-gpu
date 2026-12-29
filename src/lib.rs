@@ -750,12 +750,6 @@ impl GpuRenderer {
                                     mask_pixel[0],
                                 ]);
                             }
-                            if std::env::var_os("GPU_DEBUG_SMASK").is_some() {
-                                eprintln!(
-                                    "smask separate dw={dw} dh={dh} bw={bw} bh={bh} sw={} sh={}",
-                                    smask.width, smask.height
-                                );
-                            }
                             Some((combined, dw, dh))
                         });
                     let Some((rgba, tex_width, tex_height)) =

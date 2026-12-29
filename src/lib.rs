@@ -36,6 +36,8 @@ use torcular_layout::Rect;
 struct SolidVertex {
     position: [f32; 2],
     colour: [f32; 4],
+    seg: [f32; 4],
+    clip: [f32; 2],
 }
 
 #[repr(C)]
@@ -58,6 +60,8 @@ pub struct GpuRenderer {
     queue: wgpu::Queue,
     solid: Vec<wgpu::RenderPipeline>,
     solid_single: Vec<wgpu::RenderPipeline>,
+    fill_layout: wgpu::BindGroupLayout,
+    fill_binding: std::cell::RefCell<Option<(wgpu::Buffer, wgpu::BindGroup)>>,
     textured: Vec<wgpu::RenderPipeline>,
     textured_single: Vec<wgpu::RenderPipeline>,
     masked: wgpu::RenderPipeline,
@@ -129,6 +133,7 @@ enum Cmd {
         mask: Vec<Cmd>,
         ops: Vec<Cmd>,
         luminance: bool,
+        blend: BlendMode,
         backdrop: Option<[f32; 4]>,
         scissor: Option<[u32; 4]>,
     },
@@ -188,6 +193,9 @@ struct Collector {
     scissor: Option<[u32; 4]>,
     glyph_run: Option<u32>,
     glyph_paths: Vec<GlyphPath>,
+    planes: Vec<[f32; 4]>,
+    plane_base: usize,
+    allow_convex: bool,
 }
 
 struct GlyphPath {
@@ -300,9 +308,22 @@ impl GpuRenderer {
                 },
             ],
         });
+        let fill_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("torcular-gpu-fill-layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 7,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
         let solid_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("torcular-gpu-solid-layout"),
-            bind_group_layouts: &[],
+            bind_group_layouts: &[&fill_layout],
             push_constant_ranges: &[],
         });
         let textured_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -536,6 +557,8 @@ impl GpuRenderer {
             queue,
             solid,
             solid_single,
+            fill_layout,
+            fill_binding: std::cell::RefCell::new(None),
             textured,
             textured_single,
             masked,
@@ -573,11 +596,37 @@ impl GpuRenderer {
             scissor: None,
             glyph_run: None,
             glyph_paths: Vec::new(),
+            planes: Vec::new(),
+            plane_base: 0,
+            allow_convex: true,
         };
         collector.emit(&list.ops);
         collector.flush();
         let mut warnings = collector.warnings;
         let cmds = collector.cmds;
+        let planes = std::mem::take(&mut collector.planes);
+        let plane_data = if planes.is_empty() {
+            vec![[0.0f32, 0.0, 1.0e20, 0.0]]
+        } else {
+            planes
+        };
+        let fill_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("torcular-gpu-fill-planes"),
+            size: (plane_data.len() * std::mem::size_of::<[f32; 4]>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue
+            .write_buffer(&fill_buffer, 0, bytemuck::cast_slice(&plane_data));
+        let fill_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("torcular-gpu-fill-group"),
+            layout: &self.fill_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 7,
+                resource: fill_buffer.as_entire_binding(),
+            }],
+        });
+        *self.fill_binding.borrow_mut() = Some((fill_buffer, fill_group));
 
         let prepared = self.prepare(&cmds, width, height);
         for warning in self.warnings.borrow_mut().drain(..) {
@@ -650,6 +699,7 @@ impl GpuRenderer {
         }
         drop(mapped);
         readback.unmap();
+        *self.fill_binding.borrow_mut() = None;
 
         GpuFrame {
             width,
@@ -950,6 +1000,9 @@ impl GpuRenderer {
                         scissor: None,
                         glyph_run: None,
                         glyph_paths: Vec::new(),
+                        planes: Vec::new(),
+                        plane_base: 0,
+                        allow_convex: false,
                     };
                     cell.emit(&pattern.cell.ops);
                     cell.flush();
@@ -1110,6 +1163,7 @@ impl GpuRenderer {
                     mask,
                     ops,
                     luminance,
+                    blend,
                     backdrop,
                     scissor,
                 } => {
@@ -1133,12 +1187,32 @@ impl GpuRenderer {
                     let content_prepared = self.prepare(ops, width, height);
                     let content_texture = self.create_target(width, height, true);
                     self.draw(&content_texture, &content_prepared, Clear::Transparent);
-                    out.push(Prepared::Masked {
-                        content: content_texture,
-                        mask: mask_texture,
-                        luminance: *luminance,
-                        scissor: *scissor,
-                    });
+                    if *blend == BlendMode::Normal {
+                        out.push(Prepared::Masked {
+                            content: content_texture,
+                            mask: mask_texture,
+                            luminance: *luminance,
+                            scissor: *scissor,
+                        });
+                    } else {
+                        let masked = self.create_target(width, height, true);
+                        self.draw(
+                            &masked,
+                            &[Prepared::Masked {
+                                content: content_texture,
+                                mask: mask_texture,
+                                luminance: *luminance,
+                                scissor: None,
+                            }],
+                            Clear::Transparent,
+                        );
+                        out.push(Prepared::Blend {
+                            texture: masked,
+                            mode: blend_code(*blend),
+                            alpha: 1.0,
+                            scissor: *scissor,
+                        });
+                    }
                 }
                 Cmd::Group {
                     cmds: inner,
@@ -1641,6 +1715,9 @@ impl GpuRenderer {
                         } else {
                             &self.solid[blend.index()]
                         });
+                        if let Some((_, group)) = self.fill_binding.borrow().as_ref() {
+                            pass.set_bind_group(0, group, &[]);
+                        }
                         pass.set_vertex_buffer(0, buffer.slice(..));
                         pass.draw(0..vertices.len() as u32, 0..1);
                     }
@@ -2157,6 +2234,16 @@ fn create_solid_pipeline(
                         offset: 8,
                         shader_location: 1,
                     },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x4,
+                        offset: 24,
+                        shader_location: 2,
+                    },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x2,
+                        offset: 40,
+                        shader_location: 3,
+                    },
                 ],
             }],
         },
@@ -2301,11 +2388,21 @@ impl Collector {
     }
 
     fn push_triangle(&mut self, a: (f32, f32), b: (f32, f32), c: (f32, f32), colour: [f32; 4]) {
+        let map = |(x, y): (f32, f32)| self.transform.map(x, y);
+        self.push_device_triangle(map(a), map(b), map(c), colour);
+    }
+
+    fn push_device_triangle(
+        &mut self,
+        a: (f32, f32),
+        b: (f32, f32),
+        c: (f32, f32),
+        colour: [f32; 4],
+    ) {
         if !self.pending.is_empty() && self.current_blend != self.pending_blend {
             self.flush();
         }
-        for (x, y) in [a, b, c] {
-            let (dx, dy) = self.transform.map(x, y);
+        for (dx, dy) in [a, b, c] {
             if self.pending.is_empty() {
                 self.pending_scissor = self.scissor;
                 self.pending_blend = self.current_blend;
@@ -2313,6 +2410,8 @@ impl Collector {
             self.pending.push(SolidVertex {
                 position: ndc(dx, dy, self.width, self.height),
                 colour: premultiply(colour),
+                seg: [0.0; 4],
+                clip: [0.0; 2],
             });
         }
     }
@@ -2346,9 +2445,13 @@ impl Collector {
                         scissor: None,
                         glyph_run: None,
                         glyph_paths: Vec::new(),
+                        planes: Vec::new(),
+                        plane_base: self.plane_base + self.planes.len(),
+                        allow_convex: self.allow_convex,
                     };
                     inner.emit(std::slice::from_ref(&inner_op));
                     inner.flush();
+                    self.planes.extend(std::mem::take(&mut inner.planes));
                     for warning in inner.warnings.drain(..) {
                         self.warn(&warning);
                     }
@@ -2465,7 +2568,9 @@ impl Collector {
                                 continue;
                             }
                         }
-                        self.fill_path(segments, *colour, *even_odd);
+                        if !(self.allow_convex && self.convex_fill(segments, *colour)) {
+                            self.fill_path(segments, *colour, *even_odd);
+                        }
                     }
                     if let Some(colour) = stroke {
                         self.stroke_path(segments, **colour, *width, stroke_style.as_deref());
@@ -2611,33 +2716,14 @@ impl Collector {
                 } => {
                     // Group blends run through the backdrop shader.
                     let kind = *blend;
-                    let build = |ops: &[DrawOp]| -> Vec<Cmd> {
-                        let mut inner = Collector {
-                            width: self.width,
-                            height: self.height,
-                            transform: self.transform,
-                            warnings: Vec::new(),
-                            cmds: Vec::new(),
-                            pending: Vec::new(),
-                            pending_scissor: None,
-                            pending_blend: BlendKind::Normal,
-                            current_blend: BlendKind::Normal,
-                            scissor: None,
-                            glyph_run: None,
-                            glyph_paths: Vec::new(),
-                        };
-                        inner.emit(ops);
-                        inner.flush();
-                        inner.cmds
-                    };
-                    let inner_cmds = build(ops);
+                    let inner_cmds = self.emit_child_cmds(ops);
                     // Knockout groups composite each child over the group's
                     // initial backdrop; with an isolated buffer that means
                     // each child replaces the previous one where it covers.
                     let children = if *knockout {
                         Some(
                             ops.iter()
-                                .map(|op| build(std::slice::from_ref(op)))
+                                .map(|op| self.emit_child_cmds(std::slice::from_ref(op)))
                                 .collect(),
                         )
                     } else {
@@ -2667,9 +2753,6 @@ impl Collector {
                     backdrop,
                     ops,
                 } => {
-                    if *blend != BlendMode::Normal {
-                        self.warn("soft-mask blend modes other than Normal are painted as Normal");
-                    }
                     if transfer.is_some() {
                         self.warn("soft-mask transfer functions are ignored by the GPU backend");
                     }
@@ -2686,9 +2769,13 @@ impl Collector {
                         scissor: None,
                         glyph_run: None,
                         glyph_paths: Vec::new(),
+                        planes: Vec::new(),
+                        plane_base: self.plane_base + self.planes.len(),
+                        allow_convex: self.allow_convex,
                     };
                     mask_build.emit(&mask.ops);
                     mask_build.flush();
+                    self.planes.extend(std::mem::take(&mut mask_build.planes));
                     for warning in mask_build.warnings.drain(..) {
                         self.warn(&warning);
                     }
@@ -2705,9 +2792,13 @@ impl Collector {
                         scissor: None,
                         glyph_run: None,
                         glyph_paths: Vec::new(),
+                        planes: Vec::new(),
+                        plane_base: self.plane_base + self.planes.len(),
+                        allow_convex: self.allow_convex,
                     };
                     content.emit(ops);
                     content.flush();
+                    self.planes.extend(std::mem::take(&mut content.planes));
                     for warning in content.warnings.drain(..) {
                         self.warn(&warning);
                     }
@@ -2717,6 +2808,7 @@ impl Collector {
                         mask: mask_build.cmds,
                         ops: content.cmds,
                         luminance: *luminance,
+                        blend: *blend,
                         backdrop: *backdrop,
                         scissor,
                     });
@@ -2747,9 +2839,13 @@ impl Collector {
                         scissor: None,
                         glyph_run: None,
                         glyph_paths: Vec::new(),
+                        planes: Vec::new(),
+                        plane_base: self.plane_base + self.planes.len(),
+                        allow_convex: self.allow_convex,
                     };
                     content.emit(ops);
                     content.flush();
+                    self.planes.extend(std::mem::take(&mut content.planes));
                     for warning in content.warnings.drain(..) {
                         self.warn(&warning);
                     }
@@ -2851,8 +2947,153 @@ impl Collector {
             self.pending.push(SolidVertex {
                 position: ndc(x, y, self.width, self.height),
                 colour: premultiply(colour),
+                seg: [0.0; 4],
+                clip: [0.0; 2],
             });
         }
+    }
+
+    fn emit_child_cmds(&mut self, ops: &[DrawOp]) -> Vec<Cmd> {
+        let mut inner = Collector {
+            width: self.width,
+            height: self.height,
+            transform: self.transform,
+            warnings: Vec::new(),
+            cmds: Vec::new(),
+            pending: Vec::new(),
+            pending_scissor: None,
+            pending_blend: BlendKind::Normal,
+            current_blend: BlendKind::Normal,
+            scissor: None,
+            glyph_run: None,
+            glyph_paths: Vec::new(),
+            planes: Vec::new(),
+            plane_base: self.plane_base + self.planes.len(),
+            allow_convex: self.allow_convex,
+        };
+        inner.emit(ops);
+        inner.flush();
+        self.planes.extend(std::mem::take(&mut inner.planes));
+        for warning in inner.warnings.drain(..) {
+            self.warn(&warning);
+        }
+        inner.cmds
+    }
+
+    fn convex_fill(&mut self, segments: &[PathSegment], colour: [f32; 4]) -> bool {
+        const STRIDE: usize = 20;
+        let mut verts: Vec<(f32, f32)> = Vec::new();
+        for segment in segments {
+            match segment {
+                PathSegment::MoveTo(p) => {
+                    if !verts.is_empty() {
+                        return false;
+                    }
+                    let v = self.transform.map(p.x as f32 / 1.0e6, p.y as f32 / 1.0e6);
+                    verts.push((v.0 as f32, v.1 as f32));
+                }
+                PathSegment::LineTo(p) => {
+                    if verts.is_empty() {
+                        return false;
+                    }
+                    let v = self.transform.map(p.x as f32 / 1.0e6, p.y as f32 / 1.0e6);
+                    let v = (v.0 as f32, v.1 as f32);
+                    let last = *verts.last().unwrap();
+                    if (v.0 - last.0).abs() > 1e-6 || (v.1 - last.1).abs() > 1e-6 {
+                        verts.push(v);
+                    }
+                }
+                PathSegment::CubicTo { .. } => return false,
+                PathSegment::Close => {}
+            }
+        }
+        if verts.len() > 1 {
+            let first = verts[0];
+            let last = *verts.last().unwrap();
+            if (first.0 - last.0).abs() <= 1e-6 && (first.1 - last.1).abs() <= 1e-6 {
+                verts.pop();
+            }
+        }
+        if verts.len() < 3 || verts.len() > STRIDE {
+            return false;
+        }
+        let n = verts.len();
+        let mut area = 0.0f64;
+        for i in 0..n {
+            let a = verts[i];
+            let b = verts[(i + 1) % n];
+            area += f64::from(a.0) * f64::from(b.1) - f64::from(b.0) * f64::from(a.1);
+        }
+        if area.abs() < 1e-6 {
+            return false;
+        }
+        if area < 0.0 {
+            verts.reverse();
+        }
+        for i in 0..n {
+            let a = verts[i];
+            let b = verts[(i + 1) % n];
+            let c = verts[(i + 2) % n];
+            let e1 = (b.0 - a.0, b.1 - a.1);
+            let e2 = (c.0 - b.0, c.1 - b.1);
+            let cross = e1.0 * e2.1 - e1.1 * e2.0;
+            if cross < -1e-3 {
+                return false;
+            }
+        }
+        let id = self.plane_base + self.planes.len() / STRIDE;
+        for i in 0..n {
+            let a = verts[i];
+            let b = verts[(i + 1) % n];
+            let dx = b.0 - a.0;
+            let dy = b.1 - a.1;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len < 1e-6 {
+                return false;
+            }
+            let nx = dy / len;
+            let ny = -dx / len;
+            let d = nx * a.0 + ny * a.1;
+            self.planes.push([nx, ny, d, 0.0]);
+        }
+        for _ in n..STRIDE {
+            self.planes.push([0.0, 0.0, 1.0e20, 0.0]);
+        }
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for &(x, y) in &verts {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        let pad = 1.5f32;
+        let corners = [
+            (min_x - pad, min_y - pad),
+            (max_x + pad, min_y - pad),
+            (min_x - pad, max_y + pad),
+            (max_x + pad, max_y + pad),
+        ];
+        if !self.pending.is_empty() && self.current_blend != self.pending_blend {
+            self.flush();
+        }
+        if self.pending.is_empty() {
+            self.pending_scissor = self.scissor;
+            self.pending_blend = self.current_blend;
+        }
+        let premultiplied = premultiply(colour);
+        for index in [0usize, 1, 2, 2, 1, 3] {
+            let (x, y) = corners[index];
+            self.pending.push(SolidVertex {
+                position: ndc(x, y, self.width, self.height),
+                colour: premultiplied,
+                seg: [0.0; 4],
+                clip: [-(id as f32 + 1.0), 0.0],
+            });
+        }
+        true
     }
 
     fn fill_path(&mut self, segments: &[PathSegment], colour: [f32; 4], even_odd: bool) {
@@ -2885,6 +3126,136 @@ impl Collector {
         }
     }
 
+    fn stroke_hairline(
+        &mut self,
+        segments: &[PathSegment],
+        colour: [f32; 4],
+        coverage: f32,
+        _style: Option<&torcular_display::StrokeStyle>,
+    ) {
+        if coverage <= 0.0 {
+            return;
+        }
+        let scale = (coverage * 256.0) as i32;
+        let factor = ((255 * scale) >> 8) as f32 / 255.0;
+        if factor <= 0.0 {
+            return;
+        }
+        let colour = [colour[0], colour[1], colour[2], colour[3] * factor];
+        let mut current: Vec<(f32, f32)> = Vec::new();
+        let mut start: Option<(f32, f32)> = None;
+        let mut flush = |points: &mut Vec<(f32, f32)>, owner: &mut Self, colour: [f32; 4]| {
+            for window in points.windows(2) {
+                owner.push_hairline_segment(window[0], window[1], colour);
+            }
+            points.clear();
+        };
+        for segment in segments {
+            match segment {
+                PathSegment::MoveTo(p) => {
+                    flush(&mut current, self, colour);
+                    let pt = self.transform.map(p.x as f32 / 1.0e6, p.y as f32 / 1.0e6);
+                    start = Some(pt);
+                    current.push(pt);
+                }
+                PathSegment::LineTo(p) => {
+                    let pt = self.transform.map(p.x as f32 / 1.0e6, p.y as f32 / 1.0e6);
+                    current.push(pt);
+                }
+                PathSegment::CubicTo {
+                    control1,
+                    control2,
+                    to,
+                } => {
+                    let p0 = *current.last().unwrap_or(&(0.0, 0.0));
+                    let c1 = self
+                        .transform
+                        .map(control1.x as f32 / 1.0e6, control1.y as f32 / 1.0e6);
+                    let c2 = self
+                        .transform
+                        .map(control2.x as f32 / 1.0e6, control2.y as f32 / 1.0e6);
+                    let p3 = self.transform.map(to.x as f32 / 1.0e6, to.y as f32 / 1.0e6);
+                    for step in 1..=24 {
+                        let t = step as f32 / 24.0;
+                        let mt = 1.0 - t;
+                        let x = mt * mt * mt * p0.0
+                            + 3.0 * mt * mt * t * c1.0
+                            + 3.0 * mt * t * t * c2.0
+                            + t * t * t * p3.0;
+                        let y = mt * mt * mt * p0.1
+                            + 3.0 * mt * mt * t * c1.1
+                            + 3.0 * mt * t * t * c2.1
+                            + t * t * t * p3.1;
+                        current.push((x, y));
+                    }
+                }
+                PathSegment::Close => {
+                    if let Some(first) = start {
+                        current.push(first);
+                        flush(&mut current, self, colour);
+                        start = None;
+                    }
+                }
+            }
+        }
+        flush(&mut current, self, colour);
+    }
+
+    fn push_hairline_segment(&mut self, a: (f32, f32), b: (f32, f32), colour: [f32; 4]) {
+        let Some((a, b)) = clip_hairline_segment(a, b, self.width as f32, self.height as f32)
+        else {
+            return;
+        };
+        let x0 = (a.0 * 64.0) as i32;
+        let y0 = (a.1 * 64.0) as i32;
+        let x1 = (b.0 * 64.0) as i32;
+        let y1 = (b.1 * 64.0) as i32;
+        let mut pieces = Vec::new();
+        split_hairline(x0, y0, x1, y1, &mut pieces);
+        for [x0, y0, x1, y1] in pieces {
+            self.push_hairline_piece(x0, y0, x1, y1, colour);
+        }
+    }
+
+    fn push_hairline_piece(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, colour: [f32; 4]) {
+        let a = (x0 as f32 / 64.0, y0 as f32 / 64.0);
+        let b = (x1 as f32 / 64.0, y1 as f32 / 64.0);
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 1e-6 {
+            return;
+        }
+        if !self.pending.is_empty() && self.current_blend != self.pending_blend {
+            self.flush();
+        }
+        if self.pending.is_empty() {
+            self.pending_scissor = self.scissor;
+            self.pending_blend = self.current_blend;
+        }
+        let t = (dx / len, dy / len);
+        let n = (-t.1, t.0);
+        let ext = 2.5f32;
+        let a0 = (a.0 - t.0 * ext, a.1 - t.1 * ext);
+        let b0 = (b.0 + t.0 * ext, b.1 + t.1 * ext);
+        let corners = [
+            (a0.0 - n.0 * ext, a0.1 - n.1 * ext),
+            (a0.0 + n.0 * ext, a0.1 + n.1 * ext),
+            (b0.0 + n.0 * ext, b0.1 + n.1 * ext),
+            (b0.0 - n.0 * ext, b0.1 - n.1 * ext),
+        ];
+        let premultiplied = premultiply(colour);
+        for index in [0usize, 1, 2, 0, 2, 3] {
+            let (x, y) = corners[index];
+            self.pending.push(SolidVertex {
+                position: ndc(x, y, self.width, self.height),
+                colour: premultiplied,
+                seg: [x0 as f32, y0 as f32, x1 as f32, y1 as f32],
+                clip: [self.width as f32, self.height as f32],
+            });
+        }
+    }
+
     fn stroke_path(
         &mut self,
         segments: &[PathSegment],
@@ -2892,6 +3263,27 @@ impl Collector {
         width: f32,
         style: Option<&torcular_display::StrokeStyle>,
     ) {
+        let dashed = style.filter(|style| !style.dash.is_empty());
+        let fast_len = |dx: f32, dy: f32| {
+            let x = dx.abs();
+            let y = dy.abs();
+            if x < y {
+                y + x * 0.5
+            } else {
+                x + y * 0.5
+            }
+        };
+        let len0 = fast_len(self.transform.sx * width, self.transform.ky * width);
+        let len1 = fast_len(self.transform.kx * width, self.transform.sy * width);
+        if width >= 0.0 && dashed.is_none() && len0 <= 1.0 && len1 <= 1.0 {
+            let coverage = if width == 0.0 {
+                1.0
+            } else {
+                (len0 + len1) * 0.5
+            };
+            self.stroke_hairline(segments, colour, coverage, style);
+            return;
+        }
         let Some(path) = lyon_path(segments) else {
             return;
         };
@@ -4072,6 +4464,90 @@ fn dashed_path(segments: &[PathSegment], dash: &[f32], offset: f32) -> LyonPath 
     builder.build()
 }
 
+/// Port of tiny-skia's `line_clipper::intersect` against the render target.
+/// The CPU hairline rasteriser clips every segment to the pixmap rect before
+/// converting to fixed point, which also keeps the (0, 0) clamp of its minor
+/// blitters from painting segments that are off the top or left edge.
+fn clip_hairline_segment(
+    a: (f32, f32),
+    b: (f32, f32),
+    width: f32,
+    height: f32,
+) -> Option<((f32, f32), (f32, f32))> {
+    let nearly_zero = |v: f32| v.abs() <= 1.0 / 4096.0;
+    let sect_h = |src: [(f32, f32); 2], y: f32| -> f32 {
+        let dy = src[1].1 - src[0].1;
+        if nearly_zero(dy) {
+            (src[0].0 + src[1].0) * 0.5
+        } else {
+            let x0 = f64::from(src[0].0);
+            let y0 = f64::from(src[0].1);
+            let x1 = f64::from(src[1].0);
+            let y1 = f64::from(src[1].1);
+            let result = x0 + (f64::from(y) - y0) * (x1 - x0) / (y1 - y0);
+            let (lo, hi) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+            result.clamp(lo, hi) as f32
+        }
+    };
+    let sect_v = |src: [(f32, f32); 2], x: f32| -> f32 {
+        let dx = src[1].0 - src[0].0;
+        if nearly_zero(dx) {
+            (src[0].1 + src[1].1) * 0.5
+        } else {
+            let x0 = f64::from(src[0].0);
+            let y0 = f64::from(src[0].1);
+            let x1 = f64::from(src[1].0);
+            let y1 = f64::from(src[1].1);
+            let result = y0 + (f64::from(x) - x0) * (y1 - y0) / (x1 - x0);
+            result as f32
+        }
+    };
+    let pin = |value: f32, l0: f32, l1: f32| -> f32 {
+        let (lo, hi) = if l0 <= l1 { (l0, l1) } else { (l1, l0) };
+        value.clamp(lo, hi)
+    };
+    let (left, top, right, bottom) = (-1.0f32, -1.0f32, width + 1.0, height + 1.0);
+    let src = [a, b];
+    let mut tmp = src;
+    let (i0, i1) = if a.1 < b.1 { (0, 1) } else { (1, 0) };
+    if tmp[i0].1 < top {
+        tmp[i0] = (sect_h(src, top), top);
+    }
+    if tmp[i1].1 > bottom {
+        tmp[i1] = (sect_h(src, bottom), bottom);
+    }
+    let (i0, i1) = if tmp[0].0 < tmp[1].0 { (0, 1) } else { (1, 0) };
+    if tmp[i1].0 <= left || tmp[i0].0 >= right {
+        if tmp[0].0 != tmp[1].0 || tmp[0].0 < left || tmp[0].0 > right {
+            return None;
+        }
+    }
+    if tmp[i0].0 < left {
+        tmp[i0] = (left, sect_v(src, left));
+    }
+    if tmp[i1].0 > right {
+        tmp[i1] = (right, sect_v(src, right));
+    }
+    // tiny-skia's intersect writes back the clipped endpoints preserving the
+    // original direction; tmp does that already.
+    let _ = pin;
+    Some((tmp[0], tmp[1]))
+}
+
+/// Mirrors tiny-skia's recursive split of long anti-hairlines (more than
+/// 511 device pixels) at their fixed-point midpoint, so every emitted
+/// piece goes through the same per-column arithmetic as the CPU rasteriser.
+fn split_hairline(x0: i32, y0: i32, x1: i32, y1: i32, out: &mut Vec<[i32; 4]>) {
+    if (x1 - x0).abs() > 32704 || (y1 - y0).abs() > 32704 {
+        let hx = (x0 >> 1) + (x1 >> 1);
+        let hy = (y0 >> 1) + (y1 >> 1);
+        split_hairline(x0, y0, hx, hy, out);
+        split_hairline(hx, hy, x1, y1, out);
+        return;
+    }
+    out.push([x0, y0, x1, y1]);
+}
+
 /// Snaps a fill-only unstroked axis-aligned rectangle to whole device pixels,
 /// porting the CPU rasteriser's pdfium `snapped_fill_rect` rule so subpixel
 /// business rules and table borders stay one crisp pixel wide.
@@ -4168,6 +4644,17 @@ fn snapped_fill_rect(segments: &[PathSegment], transform: Affine) -> Option<(f32
 }
 
 fn lyon_path(segments: &[PathSegment]) -> Option<LyonPath> {
+    lyon_path_with(segments, |x, y| (x, y))
+}
+
+fn lyon_path_device(segments: &[PathSegment], transform: Affine) -> Option<LyonPath> {
+    lyon_path_with(segments, |x, y| transform.map(x, y))
+}
+
+fn lyon_path_with(
+    segments: &[PathSegment],
+    map: impl Fn(f32, f32) -> (f32, f32),
+) -> Option<LyonPath> {
     if segments.is_empty() {
         return None;
     }
@@ -4179,21 +4666,26 @@ fn lyon_path(segments: &[PathSegment]) -> Option<LyonPath> {
                 if open {
                     builder.end(false);
                 }
-                builder.begin(lyon_point(p.x as f32 / 1.0e6, p.y as f32 / 1.0e6));
+                let (x, y) = map(p.x as f32 / 1.0e6, p.y as f32 / 1.0e6);
+                builder.begin(lyon_point(x, y));
                 open = true;
             }
             PathSegment::LineTo(p) => {
-                builder.line_to(lyon_point(p.x as f32 / 1.0e6, p.y as f32 / 1.0e6));
+                let (x, y) = map(p.x as f32 / 1.0e6, p.y as f32 / 1.0e6);
+                builder.line_to(lyon_point(x, y));
             }
             PathSegment::CubicTo {
                 control1,
                 control2,
                 to,
             } => {
+                let (c1x, c1y) = map(control1.x as f32 / 1.0e6, control1.y as f32 / 1.0e6);
+                let (c2x, c2y) = map(control2.x as f32 / 1.0e6, control2.y as f32 / 1.0e6);
+                let (tx, ty) = map(to.x as f32 / 1.0e6, to.y as f32 / 1.0e6);
                 builder.cubic_bezier_to(
-                    lyon_point(control1.x as f32 / 1.0e6, control1.y as f32 / 1.0e6),
-                    lyon_point(control2.x as f32 / 1.0e6, control2.y as f32 / 1.0e6),
-                    lyon_point(to.x as f32 / 1.0e6, to.y as f32 / 1.0e6),
+                    lyon_point(c1x, c1y),
+                    lyon_point(c2x, c2y),
+                    lyon_point(tx, ty),
                 );
             }
             PathSegment::Close => {
@@ -4289,22 +4781,285 @@ impl OutlinePen for OutlineToPath {
 }
 
 const SHADER: &str = r#"
+@group(0) @binding(7) var<storage, read> fill_planes: array<vec4<f32>>;
+
+fn convex_area(p: vec2<f32>, poly_id: u32) -> f32 {
+    var poly: array<vec2<f32>, 24>;
+    poly[0] = vec2<f32>(-0.5, -0.5);
+    poly[1] = vec2<f32>(0.5, -0.5);
+    poly[2] = vec2<f32>(0.5, 0.5);
+    poly[3] = vec2<f32>(-0.5, 0.5);
+    var count = 4u;
+    var out: array<vec2<f32>, 24>;
+    for (var plane_index = 0u; plane_index < 20u; plane_index = plane_index + 1u) {
+        let pl = fill_planes[poly_id * 20u + plane_index];
+        let pn = pl.xy;
+        let d = pl.z - dot(pn, p);
+        var out_count = 0u;
+        var prev = poly[count - 1u];
+        var prev_in = dot(pn, prev) <= d;
+        for (var i = 0u; i < count; i = i + 1u) {
+            let cur = poly[i];
+            let cur_in = dot(pn, cur) <= d;
+            if (cur_in != prev_in) {
+                let denom = select(dot(pn, cur - prev), 1.0, abs(dot(pn, cur - prev)) < 1e-9);
+                let cut = clamp((d - dot(pn, prev)) / denom, 0.0, 1.0);
+                out[out_count] = prev + (cur - prev) * cut;
+                out_count = out_count + 1u;
+            }
+            if (cur_in) {
+                out[out_count] = cur;
+                out_count = out_count + 1u;
+            }
+            prev = cur;
+            prev_in = cur_in;
+        }
+        count = out_count;
+        if count == 0u {
+            return 0.0;
+        }
+        for (var i = 0u; i < count; i = i + 1u) {
+            poly[i] = out[i];
+        }
+    }
+    if count < 3u {
+        return 0.0;
+    }
+    var area = 0.0;
+    for (var i = 0u; i < count; i = i + 1u) {
+        let j = (i + 1u) % count;
+        area = area + poly[i].x * poly[j].y - poly[j].x * poly[i].y;
+    }
+    return clamp(abs(area) * 0.5, 0.0, 1.0);
+}
+
 struct SolidOut {
     @builtin(position) position: vec4<f32>,
     @location(0) colour: vec4<f32>,
+    @location(1) @interpolate(flat) seg: vec4<f32>,
+    @location(2) @interpolate(flat) clip: vec2<f32>,
 };
 
 @vertex
-fn vs_solid(@location(0) position: vec2<f32>, @location(1) colour: vec4<f32>) -> SolidOut {
+fn vs_solid(
+    @location(0) position: vec2<f32>,
+    @location(1) colour: vec4<f32>,
+    @location(2) seg: vec4<f32>,
+    @location(3) clip: vec2<f32>,
+) -> SolidOut {
     var out: SolidOut;
     out.position = vec4<f32>(position, 0.0, 1.0);
     out.colour = colour;
+    out.seg = seg;
+    out.clip = clip;
     return out;
+}
+
+// Fixed-point hairline coverage matching tiny-skia's analytic FreeType
+// rasteriser: endpoints are 26.6 fixed point device pixels, chosen by the
+// major axis, and each major pixel column/row gets a linear split across two
+// minor pixels scaled by the fraction of the first/last pixel the segment
+// actually covers.  Running the same arithmetic per fragment keeps GPU
+// hairlines identical to the CPU reference even across thousands of stacked
+// translucent strokes.
+fn floor_div64(v: i32) -> i32 {
+    if v >= 0 {
+        return v / 64;
+    }
+    return -(((-v) + 63) / 64);
+}
+
+fn ceil_div64(v: i32) -> i32 {
+    return floor_div64(v + 63);
+}
+
+fn contribution64(v: i32) -> i32 {
+    return ((v - 1) & 63) + 1;
+}
+
+fn hairline_alpha(px: i32, py: i32, seg: vec4<f32>, clip: vec2<f32>) -> i32 {
+    var x0 = i32(seg.x);
+    var y0 = i32(seg.y);
+    var x1 = i32(seg.z);
+    var y1 = i32(seg.w);
+    let dx = abs(x1 - x0);
+    let dy = abs(y1 - y0);
+    if dx == 0 && dy == 0 {
+        return 0;
+    }
+    let sub_left = max(floor_div64(min(x0, x1)) - 1, 0);
+    let sub_right = min(ceil_div64(max(x0, x1)) + 1, i32(clip.x));
+    let sub_top = max(floor_div64(min(y0, y1)) - 1, 0);
+    let sub_bottom = min(ceil_div64(max(y0, y1)) + 1, i32(clip.y));
+    if sub_left >= sub_right || sub_top >= sub_bottom {
+        return 0;
+    }
+    if px < sub_left || px >= sub_right || py < sub_top || py >= sub_bottom {
+        return 0;
+    }
+    if dx > dy {
+        if x0 > x1 {
+            let tx = x0;
+            x0 = x1;
+            x1 = tx;
+            let ty = y0;
+            y0 = y1;
+            y1 = ty;
+        }
+        var istart = floor_div64(x0);
+        var istop = ceil_div64(x1);
+        var scale_start = 64;
+        var scale_stop = 0;
+        if istop - istart == 1 {
+            scale_start = x1 - x0;
+        } else {
+            scale_start = 64 - (x0 & 63);
+            scale_stop = x1 & 63;
+        }
+        var slope = 0;
+        var fstart = y0 << 10;
+        if y0 != y1 {
+            slope = ((y1 - y0) << 16) / (x1 - x0);
+            fstart = fstart + floor_div64(slope * (32 - (x0 & 63)) + 32);
+        }
+        if istart >= sub_right || istop <= sub_left {
+            return 0;
+        }
+        if istart < sub_left {
+            fstart = fstart + slope * (sub_left - istart);
+            istart = sub_left;
+            scale_start = 64;
+            if istop - istart == 1 {
+                scale_start = contribution64(x1);
+                scale_stop = 0;
+            }
+        }
+        if istop > sub_right {
+            istop = sub_right;
+            scale_stop = 0;
+        }
+        if px < istart || px >= istop {
+            return 0;
+        }
+        var m = 64;
+        if px == istart {
+            m = scale_start;
+        } else if scale_stop > 0 && px == istop - 1 {
+            m = scale_stop;
+        }
+        if m <= 0 {
+            return 0;
+        }
+        // The CPU cap clamps the first shifted minor coordinate at zero and
+        // every line step re-clamps, so a line entering from outside the page
+        // is pulled onto the first row instead of extrapolating from its
+        // off-page centre.
+        let fy = max(max(fstart + 32768, 0) + (px - istart) * slope, 0);
+        let v = fy;
+        let lower = v >> 16;
+        let a = (v >> 8) & 255;
+        var minor = 0;
+        if y0 == y1 {
+            if py == lower {
+                minor = a;
+            } else if lower >= 1 && py == lower - 1 {
+                minor = 255 - a;
+            }
+        } else {
+            let base = max(lower, 1);
+            if py == base {
+                minor = a;
+            } else if py == base - 1 {
+                minor = 255 - a;
+            }
+        }
+        return (minor * m) >> 6;
+    }
+    if y0 > y1 {
+        let tx = x0;
+        x0 = x1;
+        x1 = tx;
+        let ty = y0;
+        y0 = y1;
+        y1 = ty;
+    }
+    var istart = floor_div64(y0);
+    var istop = ceil_div64(y1);
+    var scale_start = 64;
+    var scale_stop = 0;
+    if istop - istart == 1 {
+        scale_start = y1 - y0;
+    } else {
+        scale_start = 64 - (y0 & 63);
+        scale_stop = y1 & 63;
+    }
+    var slope = 0;
+    var fstart = x0 << 10;
+    if x0 != x1 {
+        slope = ((x1 - x0) << 16) / (y1 - y0);
+        fstart = fstart + floor_div64(slope * (32 - (y0 & 63)) + 32);
+    }
+    if istart >= sub_bottom || istop <= sub_top {
+        return 0;
+    }
+    if istart < sub_top {
+        fstart = fstart + slope * (sub_top - istart);
+        istart = sub_top;
+        scale_start = 64;
+        if istop - istart == 1 {
+            scale_start = contribution64(y1);
+            scale_stop = 0;
+        }
+    }
+    if istop > sub_bottom {
+        istop = sub_bottom;
+        scale_stop = 0;
+    }
+    if py < istart || py >= istop {
+        return 0;
+    }
+    var m = 64;
+    if py == istart {
+        m = scale_start;
+    } else if scale_stop > 0 && py == istop - 1 {
+        m = scale_stop;
+    }
+    if m <= 0 {
+        return 0;
+    }
+    let fx = max(max(fstart + 32768, 0) + (py - istart) * slope, 0);
+    let v = fx;
+    let right = v >> 16;
+    let a = (v >> 8) & 255;
+    var minor = 0;
+    if x0 == x1 && right == 0 && px == 0 {
+        minor = 255 - ((255 - a) * a) / 255;
+    } else {
+        let base = max(right, 1);
+        if px == base {
+            minor = a;
+        } else if px == base - 1 {
+            minor = 255 - a;
+        }
+    }
+    return (minor * m) >> 6;
 }
 
 @fragment
 fn fs_solid(in: SolidOut) -> @location(0) vec4<f32> {
-    return in.colour;
+    let a = in.seg.xy;
+    let b = in.seg.zw;
+    if all(a == b) {
+        if in.clip.x < 0.0 {
+            let poly_id = u32(-in.clip.x - 1.0);
+            let pc = floor(in.position.xy) + vec2<f32>(0.5, 0.5);
+            return in.colour * convex_area(pc, poly_id);
+        }
+        return in.colour;
+    }
+    let p = vec2<i32>(floor(in.position.xy));
+    let alpha = hairline_alpha(p.x, p.y, in.seg, in.clip);
+    return in.colour * (f32(alpha) / 255.0);
 }
 
 struct TextureOut {

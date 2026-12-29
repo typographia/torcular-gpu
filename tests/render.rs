@@ -279,3 +279,83 @@ fn gpu_snaps_unstroked_subpixel_fill_rectangles_like_cpu() {
         );
     }
 }
+
+#[test]
+fn gpu_matches_cpu_on_exact_hairlines_and_convex_fills() {
+    use torcular_display::{Affine, DrawOp, PathSegment};
+    let Some(gpu) = torcular_gpu::GpuRenderer::new() else {
+        eprintln!("no wgpu adapter available; skipping the hairline comparison");
+        return;
+    };
+    let width = 64u32;
+    let height = 48u32;
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: width as f32,
+        height: height as f32,
+        scale: 1.0,
+        rotate: 0,
+    };
+    let point = |x: f64, y: f64| Point {
+        x: (x * 1_000_000.0) as i64,
+        y: (y * 1_000_000.0) as i64,
+    };
+    let polygon = |cx: f64, cy: f64, radius: f64, sides: usize, turn: f64| {
+        let mut segments = Vec::new();
+        for i in 0..sides {
+            let angle = turn + i as f64 * std::f64::consts::TAU / sides as f64;
+            let p = point(cx + radius * angle.cos(), cy + radius * angle.sin());
+            if i == 0 {
+                segments.push(PathSegment::MoveTo(p));
+            } else {
+                segments.push(PathSegment::LineTo(p));
+            }
+        }
+        segments.push(PathSegment::Close);
+        segments
+    };
+    let mut ops = Vec::new();
+    // One polygon crosses the top and left edges to exercise hairline clipping.
+    for i in 0..24 {
+        let cx = -4.0 + (i % 6) as f64 * 12.3;
+        let cy = 46.0 - (i / 6) as f64 * 11.4;
+        let fill = [0.72, 0.27, 0.66, 0.25];
+        let stroke = Box::new([0.02, 0.65, 0.46, 0.8]);
+        let segments = polygon(cx, cy, 9.3, 5 + i % 3, i as f64 * 0.37);
+        ops.push(DrawOp::Path {
+            segments,
+            bbox: Rect::new(-20_000_000, -20_000_000, 80_000_000, 70_000_000),
+            fill: Some(fill),
+            stroke: Some(stroke),
+            width: 1.0,
+            stroke_style: None,
+            even_odd: false,
+            glyph: None,
+            rect_aa: true,
+            blend: BlendMode::Normal,
+        });
+    }
+    let list = DisplayList { ops };
+    let cpu = torcular_render::render(&list, &viewport).expect("cpu render");
+    let frame = gpu.render(
+        &list,
+        width,
+        height,
+        Affine::from_row(1.0, 0.0, 0.0, -1.0, 0.0, height as f32),
+    );
+    let mut max_diff = 0u8;
+    let mut sum_diff = 0u64;
+    for (gpu_pixel, cpu_pixel) in frame.rgba.chunks_exact(4).zip(cpu.data().chunks_exact(4)) {
+        for channel in 0..3 {
+            let diff = gpu_pixel[channel].abs_diff(cpu_pixel[channel]);
+            max_diff = max_diff.max(diff);
+            sum_diff += u64::from(diff);
+        }
+    }
+    let mean_diff = sum_diff as f64 / (width * height * 3) as f64;
+    assert!(
+        max_diff <= 12 && mean_diff < 0.5,
+        "hairline/convex fill differs from CPU: max={max_diff} mean={mean_diff:.3}"
+    );
+}

@@ -26,8 +26,8 @@ use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use torcular_display::{
-    Affine, BlendMode, DisplayList, DrawOp, GlyphSnap, ImageColorSpace, ImageData, ImageFilter,
-    PathSegment, ShadingData, ShadingKind, StrokeCap, StrokeJoin,
+    Affine, BlendMode, Bpc, DisplayList, DrawOp, GlyphSnap, IccProfile, ImageColorSpace, ImageData,
+    ImageFilter, PathSegment, ShadingData, ShadingKind, StrokeCap, StrokeJoin,
 };
 use torcular_layout::Rect;
 
@@ -4017,16 +4017,54 @@ fn premultiply(colour: [f32; 4]) -> [f32; 4] {
     ]
 }
 
+/// Applies the image's `/ICCBased` profile the way CPU `decode_image_rgba`
+/// does after decoding the device samples.  The GPU backend has no ink-group
+/// or per-ExtGState intent override, so it uses the default intent/BPC policy.
+fn apply_image_icc(image: &ImageData, rgba: &mut [u8]) {
+    let Some(profile) = image.icc.as_deref() else {
+        return;
+    };
+    if !matches!(
+        profile,
+        IccProfile::Rgb(_) | IccProfile::Gray(_) | IccProfile::CalRgb(_)
+    ) {
+        return;
+    }
+    for pixel in rgba.chunks_exact_mut(4) {
+        let components = [
+            f32::from(pixel[0]) / 255.0,
+            f32::from(pixel[1]) / 255.0,
+            f32::from(pixel[2]) / 255.0,
+        ];
+        let rgb = match profile {
+            IccProfile::Rgb(_) | IccProfile::Gray(_) => {
+                profile.convert_components(&components, 0, Bpc::Default)
+            }
+            IccProfile::CalRgb(transform) => {
+                let rgb = transform.apply(components);
+                Some([rgb[0], rgb[1], rgb[2], 1.0])
+            }
+            _ => None,
+        };
+        if let Some(rgb) = rgb {
+            pixel[0] = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            pixel[1] = (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            pixel[2] = (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+}
+
 fn decode_rgba_base(image: &ImageData) -> Option<(Vec<u8>, u32, u32)> {
     if image.image_mask {
         return None;
     }
-    let (rgba, width, height) = match &image.filter {
+    let (mut rgba, width, height) = match &image.filter {
         ImageFilter::Dct => decode_jpeg(image)?,
         ImageFilter::Jpx => decode_jpx(image)?,
         ImageFilter::Raw => (samples_to_rgba(image)?, image.width, image.height),
         _ => return None,
     };
+    apply_image_icc(image, &mut rgba);
     Some((rgba, width, height))
 }
 
@@ -4046,6 +4084,7 @@ fn decode_rgba(image: &ImageData) -> Option<(Vec<u8>, u32, u32)> {
         ImageFilter::Raw => (samples_to_rgba(image)?, image.width, image.height),
         _ => return None,
     };
+    apply_image_icc(image, &mut rgba);
     if let Some(smask) = &image.smask {
         let alpha = mask_alpha(smask, width, height, false)?;
         for (index, pixel) in rgba.chunks_exact_mut(4).enumerate() {

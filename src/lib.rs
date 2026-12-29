@@ -586,7 +586,10 @@ impl GpuRenderer {
             }
         }
         let target = self.create_target(width, height, false);
-        self.draw(&target, &prepared, Clear::Paper);
+        // Like the CPU rasteriser, the page group starts from a transparent
+        // backdrop: blend modes against bare paper apply against transparency
+        // and the finished premultiplied page is flattened over white.
+        self.draw(&target, &prepared, Clear::Transparent);
 
         let bytes_per_row = width * 4;
         let padded = bytes_per_row.div_ceil(256) * 256;
@@ -636,7 +639,14 @@ impl GpuRenderer {
         let mut rgba = Vec::with_capacity((width * height * 4) as usize);
         for row in 0..height {
             let start = (row * padded) as usize;
-            rgba.extend_from_slice(&mapped[start..start + bytes_per_row as usize]);
+            for pixel in mapped[start..start + bytes_per_row as usize].chunks_exact(4) {
+                let alpha = u32::from(pixel[3]);
+                let backdrop = 255 - alpha;
+                rgba.push((u32::from(pixel[0]) + backdrop).min(255) as u8);
+                rgba.push((u32::from(pixel[1]) + backdrop).min(255) as u8);
+                rgba.push((u32::from(pixel[2]) + backdrop).min(255) as u8);
+                rgba.push(255);
+            }
         }
         drop(mapped);
         readback.unmap();
@@ -666,9 +676,6 @@ impl GpuRenderer {
                     minify,
                     scissor,
                 } => {
-                    let Some((rgba, tex_width, tex_height)) = decode_rgba(image) else {
-                        continue;
-                    };
                     // An axis-aligned image that shrinks to whole device pixels
                     // is resampled to exactly that grid, like the stretch
                     // engine; anything else keeps the mip chain.
@@ -686,25 +693,85 @@ impl GpuRenderer {
                         && (d2.1 - d3.1).abs() < 0.01
                         && (d0.0 - d2.0).abs() < 0.01
                         && (d1.0 - d3.0).abs() < 0.01;
-                    let exact = aligned.then(|| {
-                        (
-                            (d1.0 - d0.0).abs().ceil().max(1.0) as u32,
-                            (d2.1 - d0.1).abs().ceil().max(1.0) as u32,
-                        )
-                    });
-                    // A stencil is coverage, not a colour image: rasterise it
-                    // straight onto the page grid so one filter produces the
-                    // device pixels pdfium's stretch engine paints.
                     let min_x = d0.0.min(d1.0).min(d2.0).min(d3.0);
                     let max_x = d0.0.max(d1.0).max(d2.0).max(d3.0);
                     let min_y = d0.1.min(d1.1).min(d2.1).min(d3.1);
                     let max_y = d0.1.max(d1.1).max(d2.1).max(d3.1);
+                    let snap = |value: f32| {
+                        let nearest = value.round();
+                        if (value - nearest).abs() < 1.0e-3 {
+                            nearest
+                        } else {
+                            value
+                        }
+                    };
+                    let dest_left = snap(min_x).floor();
+                    let dest_top = snap(min_y).floor();
+                    let dest_w = (snap(max_x).ceil() - dest_left).max(1.0) as u32;
+                    let dest_h = (snap(max_y).ceil() - dest_top).max(1.0) as u32;
+                    let exact = aligned.then_some((dest_w, dest_h));
+                    // pdfium stretches the base image and its /SMask
+                    // independently to the integer outer rect and combines
+                    // them at device resolution.  Do the same separate area
+                    // resample when shrinking to the exact destination.
+                    let separate_smask = image
+                        .smask
+                        .as_ref()
+                        .filter(|_| !image.image_mask)
+                        .and_then(|smask| {
+                            let (dw, dh) = exact?;
+                            let (base, bw, bh) = decode_rgba_base(image)?;
+                            if dw >= bw && dh >= bh {
+                                return None;
+                            }
+                            let alpha = mask_alpha(smask, smask.width, smask.height, false)?;
+                            let interpolate = image.interpolate;
+                            let base = stretch_rgba(&base, bw, bh, dw, dh, interpolate);
+                            let mut mask_rgba = Vec::with_capacity(alpha.len() * 4);
+                            for value in alpha {
+                                mask_rgba.extend_from_slice(&[value, value, value, 255]);
+                            }
+                            let mask_rgba = stretch_rgba(
+                                &mask_rgba,
+                                smask.width,
+                                smask.height,
+                                dw,
+                                dh,
+                                interpolate,
+                            );
+                            let mut combined = Vec::with_capacity(base.len());
+                            for (base_pixel, mask_pixel) in
+                                base.chunks_exact(4).zip(mask_rgba.chunks_exact(4))
+                            {
+                                combined.extend_from_slice(&[
+                                    base_pixel[0],
+                                    base_pixel[1],
+                                    base_pixel[2],
+                                    mask_pixel[0],
+                                ]);
+                            }
+                            if std::env::var_os("GPU_DEBUG_SMASK").is_some() {
+                                eprintln!(
+                                    "smask separate dw={dw} dh={dh} bw={bw} bh={bh} sw={} sh={}",
+                                    smask.width, smask.height
+                                );
+                            }
+                            Some((combined, dw, dh))
+                        });
+                    let Some((rgba, tex_width, tex_height)) =
+                        separate_smask.or_else(|| decode_rgba(image))
+                    else {
+                        continue;
+                    };
+                    // A stencil is coverage, not a colour image: rasterise it
+                    // straight onto the page grid so one filter produces the
+                    // device pixels pdfium's stretch engine paints.
                     let stencil = (image.image_mask && aligned && max_x > min_x && max_y > min_y)
                         .then(|| {
-                            let left = min_x.floor();
-                            let top = min_y.floor();
-                            let dw = (max_x.ceil() - left).max(1.0) as u32;
-                            let dh = (max_y.ceil() - top).max(1.0) as u32;
+                            let left = dest_left;
+                            let top = dest_top;
+                            let dw = dest_w;
+                            let dh = dest_h;
                             let mut premultiplied = Vec::with_capacity(rgba.len());
                             for pixel in rgba.chunks_exact(4) {
                                 let alpha = u32::from(pixel[3]);
@@ -748,12 +815,8 @@ impl GpuRenderer {
                     } else {
                         match exact {
                             Some((dw, dh)) => {
-                                let min_x = d0.0.min(d1.0).min(d2.0).min(d3.0);
-                                let max_x = d0.0.max(d1.0).max(d2.0).max(d3.0);
-                                let min_y = d0.1.min(d1.1).min(d2.1).min(d3.1);
-                                let max_y = d0.1.max(d1.1).max(d2.1).max(d3.1);
-                                let left = min_x.round();
-                                let top = min_y.round();
+                                let left = dest_left;
+                                let top = dest_top;
                                 // Keep each corner's side so the texture keeps its
                                 // orientation.
                                 let place = |corner: (f32, f32)| {
@@ -1193,6 +1256,17 @@ impl GpuRenderer {
         let mut first = true;
         let mut index = 0;
         while index < prepared.len() {
+            if first
+                && matches!(
+                    prepared[index],
+                    Prepared::Blend { .. } | Prepared::Knockout { .. }
+                )
+            {
+                // A blend/knockout item as the first command still needs the
+                // page clear applied before its backdrop copy.
+                self.draw_simple(target, &[], clear);
+                first = false;
+            }
             if matches!(prepared[index], Prepared::Blend { .. }) {
                 self.draw_blend(target, &prepared[index]);
                 first = false;
@@ -1846,7 +1920,10 @@ impl GpuRenderer {
     }
 }
 
-/// A path or image whose blend mode needs the backdrop shader.
+/// A path or image whose blend mode needs the backdrop shader.  Every
+/// non-Normal mode goes through the shader because the page starts on a
+/// transparent backdrop, where fixed-function Multiply/Screen/Darken/Lighten
+/// rules do not match the PDF compositing formula.
 fn shader_blend(op: &DrawOp) -> Option<BlendMode> {
     let mode = match op {
         DrawOp::Path { blend, .. }
@@ -1854,7 +1931,7 @@ fn shader_blend(op: &DrawOp) -> Option<BlendMode> {
         | DrawOp::Image { blend, .. } => *blend,
         _ => return None,
     };
-    (BlendKind::of(mode).is_none()).then_some(mode)
+    (mode != BlendMode::Normal).then_some(mode)
 }
 
 /// The same op with its blend reset, so a wrapper group can own the mode.
@@ -3046,6 +3123,135 @@ fn resample_area(rgba: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
 /// the source covers, so the weights follow the page grid rather than an
 /// image-aligned one.
 #[allow(clippy::too_many_arguments)]
+/// pdfium `CStretchEngine::WeightTable` weights for one axis: area-average
+/// when shrinking, nearest at the destination pixel centre when enlarging, or
+/// two-tap bilinear when interpolation is requested.  16.16 fixed point with
+/// pdfium's rounding-error carry so each row sums to exactly 1.0.
+fn stretch_weights(dest_len: usize, src_len: usize, interpolate: bool) -> Vec<Vec<(usize, u32)>> {
+    const ONE: i64 = 1 << 16;
+    let scale = src_len as f64 / dest_len as f64;
+    let mut table = Vec::with_capacity(dest_len);
+    for dp in 0..dest_len {
+        if scale < 1.0 {
+            let pos = dp as f64 * scale + scale / 2.0;
+            if interpolate {
+                let src_start = ((pos - 0.5).floor().max(0.0) as usize).min(src_len - 1);
+                let src_end = ((pos + 0.5).floor() as i64).clamp(0, src_len as i64 - 1) as usize;
+                if src_start >= src_end {
+                    table.push(vec![(src_start, ONE as u32)]);
+                } else {
+                    let second = ((pos - src_start as f64 - 0.5) * ONE as f64)
+                        .round()
+                        .clamp(0.0, ONE as f64) as u32;
+                    table.push(vec![
+                        (src_start, ONE as u32 - second),
+                        (src_start + 1, second),
+                    ]);
+                }
+                continue;
+            }
+            let pos = pos.floor();
+            let pos = (pos.max(0.0) as usize).min(src_len - 1);
+            table.push(vec![(pos, ONE as u32)]);
+            continue;
+        }
+        let src_start = dp as f64 * scale;
+        let start_i = (src_start.floor().max(0.0) as usize).min(src_len - 1);
+        let end_i = ((src_start + scale).floor() as i64).clamp(0, src_len as i64 - 1) as usize;
+        let mut weights: Vec<(usize, u32)> = Vec::new();
+        if start_i > end_i {
+            weights.push((start_i, ONE as u32));
+            table.push(weights);
+            continue;
+        }
+        let mut remaining = ONE;
+        let mut rounding_error = 0.0f64;
+        for j in start_i..end_i {
+            let dest_start = j as f64 / scale;
+            let dest_end = (j + 1) as f64 / scale;
+            let (dest_start, dest_end) = (dest_start.min(dest_end), dest_start.max(dest_end));
+            let area_start = dest_start.max(dp as f64);
+            let area_end = dest_end.min((dp + 1) as f64);
+            let weight = (area_end - area_start).max(0.0) + rounding_error;
+            let fixed = (weight * ONE as f64).round() as i64;
+            if fixed != 0 {
+                weights.push((j, fixed as u32));
+            }
+            remaining -= fixed;
+            rounding_error = weight - fixed as f64 / ONE as f64;
+        }
+        if remaining > 0 && remaining <= ONE {
+            weights.push((end_i, remaining as u32));
+        } else if let Some(last) = weights.last_mut() {
+            last.1 = (last.1 as i64 + remaining).clamp(0, ONE) as u32;
+        }
+        table.push(weights);
+    }
+    table
+}
+
+/// pdfium's two-pass 16.16 fixed-point stretch over RGBA rows and columns.
+fn stretch_rgba(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dest_w: u32,
+    dest_h: u32,
+    interpolate: bool,
+) -> Vec<u8> {
+    let (sw, sh, dw, dh) = (
+        src_w as usize,
+        src_h as usize,
+        dest_w as usize,
+        dest_h as usize,
+    );
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return Vec::new();
+    }
+    if sw == dw && sh == dh {
+        return src[..sw * sh * 4].to_vec();
+    }
+    let weights_y = stretch_weights(dh, sh, interpolate);
+    let weights_x = stretch_weights(dw, sw, interpolate);
+    let row_bytes = sw * 4;
+    let mut intermediate = vec![0u8; dh * row_bytes];
+    for (dy, weights) in weights_y.iter().enumerate() {
+        let out_row = &mut intermediate[dy * row_bytes..(dy + 1) * row_bytes];
+        if weights.len() == 1 && weights[0].1 == 1 << 16 {
+            let source_row = &src[weights[0].0 * row_bytes..(weights[0].0 + 1) * row_bytes];
+            out_row.copy_from_slice(source_row);
+            continue;
+        }
+        for (byte_index, dst) in out_row.iter_mut().enumerate() {
+            let mut acc = 0u32;
+            for &(sy, weight) in weights {
+                acc += weight * u32::from(src[sy * row_bytes + byte_index]);
+            }
+            *dst = (acc >> 16) as u8;
+        }
+    }
+    let mut out = vec![0u8; dw * dh * 4];
+    let out_stride = dw * 4;
+    for dy in 0..dh {
+        let row = &intermediate[dy * row_bytes..(dy + 1) * row_bytes];
+        let out_row = &mut out[dy * out_stride..(dy + 1) * out_stride];
+        for (dx, weights) in weights_x.iter().enumerate() {
+            let dst = &mut out_row[dx * 4..dx * 4 + 4];
+            let mut acc = [0u32; 4];
+            for &(sx, weight) in weights {
+                let source = &row[sx * 4..sx * 4 + 4];
+                for c in 0..4 {
+                    acc[c] += weight * u32::from(source[c]);
+                }
+            }
+            for c in 0..4 {
+                dst[c] = (acc[c] >> 16) as u8;
+            }
+        }
+    }
+    out
+}
+
 fn resample_area_phase(
     rgba: &[u8],
     sw: u32,
@@ -3423,6 +3629,19 @@ fn premultiply(colour: [f32; 4]) -> [f32; 4] {
         colour[2] * colour[3],
         colour[3],
     ]
+}
+
+fn decode_rgba_base(image: &ImageData) -> Option<(Vec<u8>, u32, u32)> {
+    if image.image_mask {
+        return None;
+    }
+    let (rgba, width, height) = match &image.filter {
+        ImageFilter::Dct => decode_jpeg(image)?,
+        ImageFilter::Jpx => decode_jpx(image)?,
+        ImageFilter::Raw => (samples_to_rgba(image)?, image.width, image.height),
+        _ => return None,
+    };
+    Some((rgba, width, height))
 }
 
 fn decode_rgba(image: &ImageData) -> Option<(Vec<u8>, u32, u32)> {
@@ -4204,7 +4423,7 @@ fn blend_channel(mode: u32, cb: f32, cs: f32) -> f32 {
         case 1u: { return cb * cs; }
         case 2u: { return cb + cs - cb * cs; }
         case 3u: {
-            if (cs <= 0.5) { return cb * 2.0 * cs; }
+            if (cb <= 0.5) { return cb * 2.0 * cs; }
             return cb + (2.0 * cs - 1.0) - cb * (2.0 * cs - 1.0);
         }
         case 4u: { return min(cb, cs); }

@@ -91,12 +91,7 @@ pub fn scene_from_display_list(list: &DisplayList, transform: Affine) -> Windfoi
                         PathSegment::Close => PathSegment::Close,
                     })
                     .collect();
-                push_shape(
-                    path_pieces(&segments, transform),
-                    *fill,
-                    false,
-                    &mut scene,
-                );
+                push_shape(path_pieces(&segments, transform), *fill, false, &mut scene);
             }
             other => push_warning(&mut scene.warnings, unsupported_label(other)),
         }
@@ -124,12 +119,7 @@ fn push_warning(warnings: &mut Vec<String>, label: &str) {
     }
 }
 
-fn push_shape(
-    pieces: Vec<[f32; 6]>,
-    fill: [f32; 4],
-    even_odd: bool,
-    scene: &mut WindfoilScene,
-) {
+fn push_shape(pieces: Vec<[f32; 6]>, fill: [f32; 4], even_odd: bool, scene: &mut WindfoilScene) {
     if pieces.is_empty() {
         return;
     }
@@ -206,9 +196,8 @@ fn to_micro(point: &torcular_display::ClipPoint, origin: Point) -> Point {
 }
 
 fn path_pieces(segments: &[PathSegment], transform: Affine) -> Vec<[f32; 6]> {
-    let map_point = |p: Point| -> (f32, f32) {
-        transform.map(p.x as f32 / 1.0e6, p.y as f32 / 1.0e6)
-    };
+    let map_point =
+        |p: Point| -> (f32, f32) { transform.map(p.x as f32 / 1.0e6, p.y as f32 / 1.0e6) };
     let mut pieces = Vec::new();
     let mut current: Option<(f32, f32)> = None;
     let mut start: Option<(f32, f32)> = None;
@@ -651,12 +640,7 @@ mod tests {
         let mut ring = circle_path(48.0, 48.0, 34.0);
         ring.extend(circle_path(48.0, 48.0, 16.0));
         let list = DisplayList {
-            ops: vec![fill(
-                ring,
-                [0.0, 0.25, 0.5, 1.0],
-                true,
-                BlendMode::Normal,
-            )],
+            ops: vec![fill(ring, [0.0, 0.25, 0.5, 1.0], true, BlendMode::Normal)],
         };
         let scene = scene_from_display_list(&list, Affine::IDENTITY);
         assert!(scene.warnings.is_empty(), "{:?}", scene.warnings);
@@ -822,12 +806,7 @@ mod tests {
         let mut flat = rect_path(0.0, 5.0, 10.0, 5.0);
         flat.truncate(4);
         let list = DisplayList {
-            ops: vec![fill(
-                flat,
-                [0.0, 0.0, 0.0, 1.0],
-                false,
-                BlendMode::Normal,
-            )],
+            ops: vec![fill(flat, [0.0, 0.0, 0.0, 1.0], false, BlendMode::Normal)],
         };
         let scene = scene_from_display_list(&list, Affine::IDENTITY);
         assert!(scene.warnings.is_empty());
